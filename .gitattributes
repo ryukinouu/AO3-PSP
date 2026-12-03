@@ -1,2 +1,11 @@
-# Auto detect text files and perform LF normalization
-* text=auto
+# Text files are stored with LF line endings and checked out that way on
+# every platform.  This matters on Windows: the PSP build runs in a Linux
+# container on the working tree, where a Makefile with CRLF endings fails.
+* text=auto eol=lf
+
+*.ttf binary
+*.png binary
+*.PNG binary
+*.bmp binary
+*.PBP binary
+*.dat binary

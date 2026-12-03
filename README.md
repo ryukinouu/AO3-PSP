@@ -1,2 +1,340 @@
 # AO3PSP
 
+Read stories from [Archive of Our Own](https://archiveofourown.org) offline on a
+PlayStation Portable.
+
+The project has two halves that meet at a small, documented file format:
+
+| | | |
+| --- | --- | --- |
+| **Downloader** | Python, desktop | Paste AO3 links into a window; it fetches each work, converts it (formatting, work skins and all) and copies it to the PSP. |
+| **Reader** | C, SDL2, PSP homebrew | A 480×272 e-reader: library, chapter list, smooth scrolling, dark and light themes, bookmarks. Developed for the PSP-3000, and frugal enough for every other model. |
+
+![The desktop downloader](docs/screenshots/downloader.png)
+
+> **Unofficial.** This project is not affiliated with or endorsed by the
+> Organization for Transformative Works. Stories belong to their authors; this
+> is a tool for reading, on your own device, things you could already read in
+> a browser.
+
+## Contents
+
+- [Quick start](#quick-start)
+- [The downloader](#the-downloader)
+- [The reader](#the-reader)
+- [Memory Stick layout](#memory-stick-layout)
+- [Building the reader](#building-the-reader)
+- [How it works](#how-it-works)
+- [Development](#development)
+- [Fonts and licences](#fonts-and-licences)
+
+## Quick start
+
+You need Python 3.10+ and, to build the reader, Docker.
+
+```sh
+# 1. the downloader
+python -m venv .venv
+.venv/Scripts/activate            # Windows  (macOS/Linux: source .venv/bin/activate)
+pip install -r requirements.txt
+python fetch_ao3.py               # opens the app
+
+# 2. the reader (produces psp_reader/EBOOT.PBP)
+docker run --rm -v "$PWD":/src -w /src/psp_reader pspdev/pspdev make
+```
+
+Then, with the PSP connected in USB mode (or an emulator's memory stick folder
+selected), press **Install reader app** and **Send all stories to PSP** in the
+downloader. That is the whole workflow; the sections below are the details.
+
+The PSP needs custom firmware (or any other way of running homebrew) to start
+an unsigned `EBOOT.PBP`.
+
+## The downloader
+
+```sh
+python fetch_ao3.py                         # the app
+python fetch_ao3.py LINK [LINK ...]         # or straight from the command line
+python fetch_ao3.py --help
+```
+
+Paste one link per line. Any link that points into a work is fine, including
+chapter links such as
+`https://archiveofourown.org/works/61971136/chapters/158469586`. Each story
+becomes a folder:
+
+```
+output/
+└── Bellflower/
+    ├── meta.txt       title, author, tags, …, and the chapter list
+    ├── about.txt      an "About this story" page
+    ├── ch01.txt
+    ├── ch02.txt
+    └── …
+```
+
+What the conversion takes care of:
+
+- **Structure**: paragraphs, headings, block quotes, lists, tables, rules,
+  line breaks, author's notes and chapter summaries.
+- **Emphasis**: bold, italic, underline, strikethrough, monospace, small
+  text, superscript numerals, ruby text.
+- **Work skins.** Authors style things like text-message conversations,
+  e-mails, chat logs and letters with custom CSS. The downloader has a small
+  CSS engine (selectors, cascade, shorthands, `::before`/`::after` content)
+  that works out what each element *looks like* and turns it into something
+  the PSP can draw: left and right chat bubbles in the author's colours,
+  full-width panels, coloured and highlighted text, blacked-out text. Labels
+  that a skin hides stay hidden.
+- **Characters.** Curly quotes, dashes and ellipses are kept (the reader's
+  fonts have them) or flattened to ASCII if you prefer. Anything the fonts
+  cannot draw is replaced by the closest thing they can, and the app tells
+  you if a story lost characters that way. The supported set is generated
+  from the font files themselves, so the two halves cannot disagree.
+
+Re-downloading a story updates it in place (new chapters, edits) and keeps
+your bookmark.
+
+### Being a good guest on AO3
+
+AO3 is run by volunteers and asks automated tools to be gentle. The
+downloader:
+
+- identifies itself honestly as a bot in its `User-Agent`; it does not
+  pretend to be a browser and does not try to get around the Archive's bot
+  protection;
+- makes **one request per work** (the "entire work" page), never one per
+  chapter;
+- waits at least five seconds between requests and backs off, for minutes if
+  need be, when the Archive says it is busy;
+- does not log in, so works restricted to registered users are out of reach.
+  For those, and whenever the Archive is turning bots away, use AO3's own
+  **Download → HTML** button and drop the file on **Import HTML file…**
+
+Adult-rated works are only fetched after you tick the box saying you want
+them.
+
+## The reader
+
+| Button | Library and chapter list | While reading |
+| --- | --- | --- |
+| D-pad ↑ ↓ | Move | Scroll one line (hold to keep going) |
+| L / R | Page up / down | Previous / next page |
+| ✕ | Open | Next page |
+| ○ | Back | Back to the chapter list (saves your place) |
+| △ | Dark / light theme | Dark / light theme |
+| □ | | Text size: small, medium, large, extra large |
+| D-pad ← → | | Previous / next chapter (press twice) |
+| Analog stick | | Scroll smoothly, at any speed |
+| START | | Save your place now |
+| SELECT | Options | Options: theme, text size, serif or sans |
+| HOME | Quit (saves your place) | Quit (saves your place) |
+
+- **Paging on at the end of a chapter** takes you to the next one, and
+  paging back at the top returns to the end of the previous one. Chapter
+  changes always take two presses, so a stray button never loses your page.
+- **Your place is saved** to `save.dat` in the story's folder when you leave
+  a chapter, press START, change chapter or quit, and quietly once a page has
+  been on screen for a few seconds. The library shows how far through each
+  story you are; *Continue reading* takes you back to the exact line.
+- **Dark mode** is true black with off-white text; **light mode** is a warm
+  paper colour. Authors' colours are kept, and adjusted when they would be
+  unreadable on the current background.
+- The screen is kept awake while you read, and allowed to sleep if you put
+  the PSP down for ten minutes.
+
+## Memory Stick layout
+
+```
+ms0:/                              (the Memory Stick)
+└── PSP/
+    └── GAME/
+        └── AO3Reader/
+            ├── EBOOT.PBP          the reader; fonts are built in
+            ├── settings.dat       created by the reader (theme, text size)
+            └── books/
+                ├── Bellflower/
+                │   ├── meta.txt
+                │   ├── about.txt
+                │   ├── ch01.txt
+                │   ├── ch02.txt
+                │   ├── …
+                │   └── save.dat   created by the reader (your place)
+                └── Another_Story/
+                    └── …
+```
+
+By hand: create `PSP/GAME/AO3Reader/`, copy `EBOOT.PBP` into it, and copy
+story folders from `output/` into `PSP/GAME/AO3Reader/books/`. The downloader's
+**Send to PSP** buttons do exactly this, and never overwrite a `save.dat`.
+
+The reader appears under **Game → Memory Stick** as *AO3 Reader*.
+
+### Trying it in an emulator
+
+[PPSSPP](https://www.ppsspp.org) works the same way. Point the downloader's
+PSP target at PPSSPP's `memstick` folder, install and send as above, then
+open `memstick/PSP/GAME/AO3Reader/EBOOT.PBP` from PPSSPP.
+
+## Building the reader
+
+The reader builds with the [pspdev](https://pspdev.github.io) toolchain. The
+toolchain's Docker image has everything needed, including SDL2 and SDL2_ttf:
+
+```sh
+# from the repository root
+docker run --rm -v "$PWD":/src -w /src/psp_reader pspdev/pspdev make
+```
+
+(In PowerShell, write `${PWD}` instead of `"$PWD"`.)
+
+The result is `psp_reader/EBOOT.PBP`. `make dist` additionally lays out
+`dist/AO3Reader/` ready to copy to `PSP/GAME/`, and `make clean` removes the
+build products. Every push is also built by GitHub Actions, which keeps the
+`EBOOT.PBP` as a downloadable artifact.
+
+## How it works
+
+```
+ archiveofourown.org                                   PSP
+        │                                               ▲
+        ▼                                               │ USB / Memory Stick
+  ao3psp.fetch ──► ao3psp.ao3 ──► ao3psp.convert ──► ao3psp.bundle ──► books/<story>/
+  polite HTTP      parse the      HTML + work-skin     meta.txt, about.txt,
+                   work page      CSS → markup         chNN.txt
+                                       ▲
+                                  ao3psp.css, ao3psp.textnorm
+```
+
+The file format in the middle is specified in
+[docs/FORMAT.md](docs/FORMAT.md). It is plain text with a handful of
+`{tags}`, chosen so that the PSP never has to parse HTML or CSS and can
+find its place in a file with nothing more than a byte offset. Chapters are
+stored as paragraphs rather than pre-wrapped lines: the PSP breaks the lines
+itself, which is what allows proportional fonts and a choice of text size.
+
+### Reader internals
+
+The reader is about 4,000 lines of C in `psp_reader/src`, split so that only
+one file knows it is running on a PSP:
+
+| File | Role |
+| --- | --- |
+| `platform.c` | The only PSP-specific code: pad, HOME/exit and power callbacks, clock, battery. A desktop implementation of the same interface lives beside it. |
+| `gfx.c` | Software canvas: fills, rounded boxes, alpha-blended glyphs in RGB565. |
+| `fonts.c` | Glyph cache over SDL_ttf, with per-glyph fallback (text → symbols → emoji). |
+| `markup.c` | Tokenizer for the chapter markup. |
+| `stream.c` | Buffered sequential reader and a random-access window over a file. |
+| `layout.c` | Streaming line breaker: chapter file → index of display lines. |
+| `reader.c` | The reading view: scrolling, paging, drawing. |
+| `library.c`, `save.c` | Story folders, `meta.txt`, bookmarks, settings. |
+| `ui.c`, `main.c` | Themes, lists, bars, toasts; the screens and the main loop. |
+
+A few decisions worth explaining:
+
+**Chapters are never loaded into memory.** Opening a chapter makes one pass
+over the file through an 8 KB buffer and records, for every line that will
+appear on screen, a 32-byte entry: where its bytes are, where it sits on the
+page, and what formatting is in effect when it starts. Drawing a screen then
+means fetching the bytes of a dozen lines through a 48 KB sliding window.
+Memory use depends on the number of lines, not the size of the file: a
+500 KB chapter needs a few hundred kilobytes of index. The reader does not
+ask for the PSP-2000/3000's extra memory, so nothing about it is specific to
+one model.
+
+**The bookmark is a byte offset.** Not a page number, not a scroll position.
+Change the text size and the reader lays the chapter out again and finds the
+line containing that byte, so your place survives any setting change.
+
+**Text is drawn by the app, not by SDL_ttf.** SDL_ttf rasterises each glyph
+once; the reader keeps the 8-bit coverage bitmaps in a 1.5 MB arena behind a
+hash table and composes text itself. That makes mixed styles, colours,
+highlights, per-glyph font fallback and baseline alignment across fonts
+straightforward, and keeps scrolling cheap.
+
+**Frames are only drawn when something changes.** The page is composed on
+the CPU into one 16-bit texture and handed to the GPU as a single quad;
+between button presses the main loop sleeps on the vertical blank. Good for
+the battery, which is the point of an e-reader.
+
+**File handles are not kept open.** A PSP can be put to sleep at any moment
+and memory-stick handles do not survive that, so the text window opens,
+reads and closes each time it refills.
+
+**Fonts are compiled into the executable** (`src/assets.S`), about 1.4 MB
+for eleven faces, so `EBOOT.PBP` is the entire install.
+
+**The engine is testable off-device.** The layout engine takes glyph widths
+through a callback and has no SDL or PSP dependency; its unit tests use a
+fake font where every character is 10 px wide. The whole app also builds for
+desktop, and can be driven by a script that presses buttons and saves
+screenshots, which CI runs with no display attached.
+
+### Limits
+
+- Scripts the embedded fonts do not cover (Chinese, Japanese, Korean,
+  Arabic, Hebrew, …) are not supported; a CJK font alone would be several
+  times the size of the whole app. Such text is replaced when downloading.
+- Images are represented by their alt text.
+- Emoji are monochrome.
+
+## Development
+
+```sh
+pip install -r requirements-dev.txt
+python -m pytest tests                       # downloader: parser, CSS engine, converter, …
+
+cd psp_reader
+make -f desktop.mk test                      # reader: layout engine unit tests
+make -f desktop.mk                           # reader as a desktop program
+build/desktop/ao3reader path/to/AO3Reader    # folder that contains books/
+make -f desktop.mk shots                     # scripted run → screenshots, no window needed
+```
+
+The desktop build needs a C compiler, SDL2 and SDL2_ttf. Keys: arrows =
+D-pad, `Z` = ✕, `X` = ○, `T` = △, `S` = □, `A`/`D` = L/R, Space = START,
+Tab = SELECT, `[` `]` = analog stick.
+
+The same script runs on the real build: `python tools/run_in_ppsspp.py
+--ppsspp path/to/ppsspp` installs `EBOOT.PBP` and the sample story into
+PPSSPP's memory stick, plays `psp_reader/tests/autotest.txt` and collects
+the screenshots.
+
+Repository layout:
+
+```
+fetch_ao3.py          entry point of the downloader
+ao3psp/               downloader package (fetch, parse, CSS, convert, bundle, GUI)
+tests/                pytest suite and HTML fixtures
+psp_reader/
+  Makefile            PSP build
+  desktop.mk          desktop build and tests
+  src/                the reader
+  assets/             embedded fonts, menu icon and backdrop
+  tests/              C unit tests, sample story, autotest script
+tools/                font subsetting, art and screenshot scripts
+docs/FORMAT.md        the story bundle format
+```
+
+`tools/build_fonts.py` regenerates the embedded fonts from their upstream
+releases (instancing, subsetting, renaming) together with
+`ao3psp/font_coverage.py`, the table that tells the downloader what the
+reader can draw.
+
+## Fonts and licences
+
+The reader embeds subsets of the following typefaces, renamed as their
+licences ask of modified versions. The licence texts are in
+[`psp_reader/assets/fonts/licenses`](psp_reader/assets/fonts/licenses).
+
+| Embedded as | From | Licence |
+| --- | --- | --- |
+| Reader Serif | [Literata](https://github.com/googlefonts/literata) | SIL OFL 1.1 |
+| Reader Sans | [Atkinson Hyperlegible Next](https://www.brailleinstitute.org/freefont/) | SIL OFL 1.1 |
+| Reader Mono | Atkinson Hyperlegible Mono | SIL OFL 1.1 |
+| Reader Symbols | [DejaVu Sans](https://dejavu-fonts.github.io) | Bitstream Vera / DejaVu licence |
+| Reader Emoji | [Noto Emoji](https://github.com/googlefonts/noto-emoji) | SIL OFL 1.1 |
+
+Built with [SDL2](https://www.libsdl.org), SDL2_ttf, FreeType and the
+[pspdev](https://pspdev.github.io) toolchain; the downloader uses Requests,
+Beautiful Soup and CustomTkinter.

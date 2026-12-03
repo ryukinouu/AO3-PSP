@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Developer helper: open the desktop app, take a screenshot of it, and quit.
 
-    python tools/gui_screenshot.py out.png [--dark] [--library DIR]
+    python tools/gui_screenshot.py out.png [--dark] [--library DIR] [--folder-label TEXT]
 
 Used to produce the README screenshots and to eyeball layout changes.  It runs
 with throw-away settings, so it never touches your real preferences.
@@ -24,6 +24,8 @@ def main() -> int:
     ap.add_argument("--dark", action="store_true")
     ap.add_argument("--library", type=Path, default=ROOT / "output")
     ap.add_argument("--links", default="", help="text to pre-fill in the links box")
+    ap.add_argument("--folder-label", default="",
+                    help="text to show as the library folder (keeps your real path out of screenshots)")
     args = ap.parse_args()
 
     from PIL import ImageGrab
@@ -37,6 +39,8 @@ def main() -> int:
         app = App(settings=settings)
         if args.links:
             app.links.insert("1.0", args.links)
+        if args.folder_label:
+            app.folder_label.configure(text=args.folder_label)
 
         def grab() -> None:
             app.update_idletasks()

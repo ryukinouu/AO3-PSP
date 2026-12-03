@@ -18,6 +18,7 @@ psp_reader/*.elf
 psp_reader/*.prx
 psp_reader/PARAM.SFO
 psp_reader/EBOOT.PBP
+psp_reader/build/
 /dist/
 
 # Editors / OS
