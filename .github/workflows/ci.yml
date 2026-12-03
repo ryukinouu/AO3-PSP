@@ -16,6 +16,35 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: python -m pytest tests -q
 
+  downloader-exe:
+    name: Downloader (Windows executable)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - name: Build AO3PSP.exe
+        run: pyinstaller --noconfirm fetch_ao3.spec
+      # the packaged program has to open its window and convert a story unaided
+      - name: Try the packaged program
+        shell: bash
+        run: |
+          set -o pipefail
+          dist/AO3PSP.exe --self-test 2>&1 | tee try.log
+          dist/AO3PSP.exe tests/fixtures/download.html -o converted 2>&1 | tee -a try.log
+          test -f converted/The_Lighthouse_Letters/ch01.txt
+      - name: Why the packaged program failed
+        if: failure()
+        shell: bash
+        run: |
+          test -f try.log && tail -n 9 try.log | sed 's/^/::error::/' || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AO3PSP-windows
+          path: dist/AO3PSP.exe
+
   reader-desktop:
     name: Reader (unit tests + headless run)
     runs-on: ubuntu-latest
@@ -64,11 +93,12 @@ jobs:
           path: dist/AO3Reader/
 
   # Once everything above has passed on main: replace the "latest" pre-release
-  # with this build, so the reader can be downloaded without building it.
+  # with this build, so the reader and the downloader can be had without
+  # building them.
   release:
     name: Publish latest build
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [downloader, reader-desktop, reader-psp]
+    needs: [downloader, downloader-exe, reader-desktop, reader-psp]
     runs-on: ubuntu-latest
     # one at a time, so that two pushes in a row cannot publish out of order
     concurrency:
@@ -80,6 +110,9 @@ jobs:
         with:
           name: AO3Reader
           path: AO3Reader
+      - uses: actions/download-artifact@v4
+        with:
+          name: AO3PSP-windows
       - name: Package the Memory Stick folder
         run: |
           mkdir -p AO3Reader/books
@@ -90,6 +123,6 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           gh release delete latest --yes --cleanup-tag || true
-          gh release create latest AO3Reader.zip AO3Reader/EBOOT.PBP \
+          gh release create latest AO3PSP.exe AO3Reader.zip AO3Reader/EBOOT.PBP \
             --target "$GITHUB_SHA" --prerelease --title "Latest build" \
-            --notes "Built automatically from commit $GITHUB_SHA after all tests passed. Unzip AO3Reader.zip into PSP/GAME/ on the Memory Stick (or copy EBOOT.PBP into an existing PSP/GAME/AO3Reader/ folder)."
+            --notes "Built automatically from commit $GITHUB_SHA after all tests passed. AO3PSP.exe is the downloader for Windows; it needs no Python, and its Install reader app button puts the reader on the PSP for you. To do that by hand, unzip AO3Reader.zip into PSP/GAME/ on the Memory Stick (or copy EBOOT.PBP into an existing PSP/GAME/AO3Reader/ folder)."

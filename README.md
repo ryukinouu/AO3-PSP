@@ -32,9 +32,13 @@ The project has two halves that meet at a small, documented file format:
 
 ## Quick start
 
-You need Python 3.10+.
+**1. The downloader.** On Windows, download
+[AO3PSP.exe](https://github.com/ryukinouu/AO3PSP/releases/download/latest/AO3PSP.exe)
+and run it. There is nothing to install, Python included. The file is not
+code-signed, so the first time Windows asks whether you are sure: **More
+info → Run anyway**.
 
-**1. The downloader**
+On macOS and Linux, or to run from the source, you need Python 3.10+:
 
 ```sh
 python -m venv .venv
@@ -46,8 +50,8 @@ python fetch_ao3.py               # opens the app
 **2. The reader.** Connect the PSP in USB mode (or pick an emulator's memory
 stick folder) and press **Install reader app** in the downloader. It fetches
 the [latest build](https://github.com/ryukinouu/AO3PSP/releases/tag/latest)
-and puts it in place; if you have [built the reader](#building-the-reader)
-yourself, your build is installed instead.
+and puts it in place. (Run from the source, it installs the reader you have
+[built yourself](#building-the-reader) if there is one.)
 
 **3.** Press **Send all stories to PSP**. That is the whole workflow; the
 sections below are the details.
@@ -62,6 +66,12 @@ python fetch_ao3.py                         # the app
 python fetch_ao3.py LINK [LINK ...]         # or straight from the command line
 python fetch_ao3.py --help
 ```
+
+`AO3PSP.exe` is the same program and takes the same arguments. Two things
+differ. It keeps its library in `Documents\AO3 Stories` rather than
+`output/`, since it has no source folder to keep it in (**Change…** in the
+app, or `-o`, picks another place). And being a windowed program it does not
+hold on to a terminal: it prints there, but the prompt comes back first.
 
 Paste one link per line. Any link that points into a work is fine, including
 chapter links such as
@@ -210,11 +220,11 @@ The result is `psp_reader/EBOOT.PBP`. `make dist` additionally lays out
 `dist/AO3Reader/` ready to copy to `PSP/GAME/`, and `make clean` removes the
 build products.
 
-Every push is also built by GitHub Actions. When the tests and both builds
+Every push is also built by GitHub Actions. When the tests and the builds
 pass on `main`, the workflow replaces the
 [latest build](https://github.com/ryukinouu/AO3PSP/releases/tag/latest)
-release with the new `EBOOT.PBP`, so that download is always the current
-code.
+release with the new `EBOOT.PBP` and `AO3PSP.exe`, so those downloads are
+always the current code.
 
 ## How it works
 
@@ -334,10 +344,23 @@ PPSSPP's memory stick, plays `psp_reader/tests/autotest.txt`, makes the same
 comparison and collects the screenshots. With `--download` it tests the build
 that CI released, which needs no toolchain on your machine.
 
+The downloader's executable is made with [PyInstaller](https://pyinstaller.org):
+
+```sh
+pyinstaller fetch_ao3.spec                   # -> dist/AO3PSP.exe
+```
+
+PyInstaller packages for the system it runs on, so this gives a Windows
+program on Windows and a macOS or Linux one there. CI builds the Windows
+one, and before publishing it has the packaged program open its window and
+convert a saved story, because what goes wrong with packaging (a theme file
+or a library left out) only shows when the result is run.
+
 Repository layout:
 
 ```
 fetch_ao3.py          entry point of the downloader
+fetch_ao3.spec        how the downloader is packaged as AO3PSP.exe
 ao3psp/               downloader package (fetch, parse, CSS, convert, bundle, GUI)
 tests/                pytest suite and HTML fixtures
 psp_reader/
@@ -371,4 +394,5 @@ licences ask of modified versions. The licence texts are in
 
 Built with [SDL2](https://www.libsdl.org), SDL2_ttf, FreeType and the
 [pspdev](https://pspdev.github.io) toolchain; the downloader uses Requests,
-Beautiful Soup and CustomTkinter.
+Beautiful Soup and CustomTkinter. `AO3PSP.exe` contains Python, Tcl/Tk and
+those libraries, each under its own licence.
