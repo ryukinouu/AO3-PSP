@@ -11,6 +11,8 @@ files that the PSP homebrew reader in ``psp_reader/`` can open:
     bundle.py    writes meta.txt, about.txt and chNN.txt
     library.py   the local story library and copying to a memory stick
     gui.py       the desktop application
+    paths.py     where files are kept, from a checkout and as a packaged program
+    console.py   terminal output for the packaged (windowed) program
 """
 
 __version__ = "1.0.0"

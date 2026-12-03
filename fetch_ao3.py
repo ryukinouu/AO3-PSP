@@ -10,6 +10,9 @@ from the command line:
 
     python fetch_ao3.py https://archiveofourown.org/works/61971136
     python fetch_ao3.py saved_story.html --send-to E:\\
+
+The same program is also packaged as a single executable that needs no Python
+(AO3PSP.exe; see fetch_ao3.spec).
 """
 
 from __future__ import annotations
@@ -18,7 +21,8 @@ import argparse
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+from ao3psp.console import borrow_console
+from ao3psp.paths import default_library
 
 
 def _cli(args: argparse.Namespace) -> int:
@@ -79,14 +83,14 @@ def _cli(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    borrow_console()
     parser = argparse.ArgumentParser(
-        prog="fetch_ao3.py",
         description="Download AO3 stories into the PSP reader's format. "
                     "With no links, opens the desktop app.")
     parser.add_argument("links", nargs="*",
                         help="AO3 work links / ids, or .html files saved with AO3's Download button")
-    parser.add_argument("-o", "--output", default=str(ROOT / "output"),
-                        help="library folder to write stories into (default: ./output)")
+    parser.add_argument("-o", "--output", default=str(default_library()),
+                        help="library folder to write stories into (default: %(default)s)")
     parser.add_argument("--adult", action="store_true",
                         help="confirm you are willing to view works AO3 marks as adult content")
     parser.add_argument("--ascii", action="store_true",
@@ -96,8 +100,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--send-to", metavar="DIR",
                         help="also copy each story to this memory stick (or PPSSPP memstick folder)")
     parser.add_argument("--user-agent", help="override the User-Agent sent to AO3")
+    # opens the app and closes it again: the check CI makes on the packaged program
+    parser.add_argument("--self-test", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
+    if args.self_test:
+        try:
+            from ao3psp.gui import self_test
+            return self_test()
+        except Exception:                                             # noqa: BLE001
+            # report and exit: the packaged program would otherwise put up an
+            # error dialog and wait for someone to close it
+            import traceback
+            traceback.print_exc()
+            return 1
     if not args.links:
         from ao3psp.gui import run
         return run(Path(args.output))

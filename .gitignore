@@ -21,6 +21,9 @@ psp_reader/EBOOT.PBP
 psp_reader/build/
 /dist/
 
+# PyInstaller's work folder (the executable itself lands in /dist/)
+/build/
+
 # Editors / OS
 .vscode/
 .idea/

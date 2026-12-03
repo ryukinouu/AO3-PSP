@@ -30,9 +30,8 @@ from .fetch import CancelledError, Fetcher
 from .library import (ReaderDownloadError, Story, delete_story, download_reader, downloaded_reader,
                       find_eboot, find_memory_sticks, install_reader, list_stories,
                       resolve_books_dir, send_to_psp)
+from .paths import CHECKOUT, FROZEN, ICON, default_library, downloads_root, settings_dir
 from .pipeline import Job, parse_inputs, run_job
-
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 # (light mode, dark mode)
 ACCENT = ("#990000", "#B43A3A")
@@ -53,13 +52,7 @@ WARN = ("#8A5A00", "#E5B769")
 # ---------------------------------------------------------------------------
 
 def _settings_path() -> Path:
-    if sys.platform == "win32":
-        base = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
-    elif sys.platform == "darwin":
-        base = Path.home() / "Library" / "Application Support"
-    else:
-        base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    return base / "AO3PSP" / "settings.json"
+    return settings_dir() / "settings.json"
 
 
 class Settings:
@@ -158,9 +151,14 @@ class App(ctk.CTk):
 
         if output_dir is not None and not self.settings["output_dir"]:
             self.settings["output_dir"] = str(output_dir)
-        self.output_dir = Path(self.settings["output_dir"] or (PROJECT_ROOT / "output"))
+        self.output_dir = Path(self.settings["output_dir"] or default_library())
 
         self.title("AO3 to PSP")
+        if sys.platform == "win32" and ICON.is_file():
+            try:
+                self.iconbitmap(str(ICON))          # title bar and taskbar
+            except tk.TclError:
+                pass
         self.geometry("1040x700")
         self.minsize(900, 600)
 
@@ -373,7 +371,7 @@ class App(ctk.CTk):
     def _change_output(self) -> None:
         chosen = filedialog.askdirectory(title="Choose the library folder",
                                          initialdir=str(self.output_dir if self.output_dir.exists()
-                                                        else PROJECT_ROOT))
+                                                        else default_library().parent))
         if chosen:
             self.output_dir = Path(chosen)
             self.settings["output_dir"] = chosen
@@ -499,7 +497,10 @@ class App(ctk.CTk):
     def install_reader_app(self) -> None:
         if self._busy() or self._books_dir is None:
             return
-        eboot = find_eboot(PROJECT_ROOT)
+        # The packaged program has no checkout to find a build in, and must not
+        # go looking beside itself: an EBOOT.PBP in a Downloads folder could be
+        # any PSP program.
+        eboot = None if FROZEN else find_eboot(CHECKOUT)
         if eboot is None:
             # nothing built on this machine: fetch the latest released build
             self._run(self._reader_worker)
@@ -587,9 +588,9 @@ class App(ctk.CTk):
         put = self._events.put
         put(("status", "Downloading the reader app…"))
         try:
-            eboot = download_reader(PROJECT_ROOT)
+            eboot = download_reader(downloads_root())
         except ReaderDownloadError as exc:
-            eboot = downloaded_reader(PROJECT_ROOT)
+            eboot = downloaded_reader(downloads_root())
             if eboot is None:
                 put(("log", f"Could not download the reader app: {exc}.", "bad"))
                 put(("finished", ""))
@@ -663,4 +664,22 @@ def _shorten(text: str, limit: int) -> str:
 def run(output_dir: Optional[Path] = None) -> int:
     app = App(output_dir)
     app.mainloop()
+    return 0
+
+
+def self_test() -> int:
+    """Open the window, let it draw once, and close it again.
+
+    This is how a packaged build is checked: it fails if Tk, the theme files
+    or the fonts did not make it into the package.  Preferences are
+    throw-away, so the user's own are neither read nor written.
+    """
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        app = App(settings=Settings(Path(tmp) / "settings.json"))
+        app.update()
+        widgets = len(app.winfo_children())
+        app.destroy()
+    print(f"self-test passed: the window opened ({widgets} panels)")
     return 0

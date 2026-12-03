@@ -1,9 +1,10 @@
-"""Draw the images the PSP's menu shows for the reader.
+"""Draw the images the PSP's menu shows for the reader, and the downloader's icon.
 
     ICON0.PNG  144x80   the icon in the Game list
     PIC1.PNG   480x272  the backdrop shown behind the menu when it is selected
+    app.ico    16-256   the desktop app's window and executable icon
 
-Both are drawn from scratch with Pillow and the project's own fonts, so
+All are drawn from scratch with Pillow and the project's own fonts, so
 there are no third-party art assets to license.
 
     python tools/make_art.py
@@ -18,6 +19,8 @@ from PIL import Image, ImageDraw, ImageFont
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "psp_reader" / "assets"
 FONTS = ASSETS / "fonts"
+APP_ICON = ROOT / "ao3psp" / "assets" / "app.ico"
+ICON_SIZES = (16, 24, 32, 48, 64, 128, 256)
 
 INK = (16, 14, 12)
 PAPER = (244, 239, 230)
@@ -111,12 +114,30 @@ def make_backdrop() -> Image.Image:
     return img.resize((480, 272), Image.LANCZOS)
 
 
+def make_app_icon() -> Image.Image:
+    """The downloader's icon: the same page and ribbon on a rounded tile."""
+    scale = 2
+    size = 256 * scale
+    tile = gradient((size, size), (64, 18, 14), INK)
+    page(ImageDraw.Draw(tile), (62 * scale, 42 * scale, 194 * scale, 218 * scale), line_gap=17 * scale,
+         radius=9 * scale, lines=[0.55, 0, 1, 0.92, 1, 0.74, 0, 1, 0.88])
+    corners = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(corners).rounded_rectangle((0, 0, size - 1, size - 1), radius=56 * scale, fill=255)
+    icon = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    icon.paste(tile, (0, 0), corners)
+    return icon.resize((256, 256), Image.LANCZOS)
+
+
 def main() -> None:
     ASSETS.mkdir(parents=True, exist_ok=True)
     for name, image in (("ICON0.PNG", make_icon()), ("PIC1.PNG", make_backdrop())):
         path = ASSETS / name
         image.save(path, optimize=True)
         print(f"{path.relative_to(ROOT)}  {image.size[0]}x{image.size[1]}  {path.stat().st_size} bytes")
+
+    APP_ICON.parent.mkdir(parents=True, exist_ok=True)
+    make_app_icon().save(APP_ICON, sizes=[(n, n) for n in ICON_SIZES])
+    print(f"{APP_ICON.relative_to(ROOT)}  {ICON_SIZES[0]}-{ICON_SIZES[-1]} px  {APP_ICON.stat().st_size} bytes")
 
 
 if __name__ == "__main__":

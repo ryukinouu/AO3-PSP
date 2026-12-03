@@ -7,5 +7,6 @@
 *.png binary
 *.PNG binary
 *.bmp binary
+*.ico binary
 *.PBP binary
 *.dat binary
