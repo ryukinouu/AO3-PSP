@@ -17,10 +17,14 @@ OBJS = src/main.o src/platform.o src/gfx.o src/fonts.o src/markup.o \
 
 # SDL_MAIN_HANDLED: we supply main() and the HOME-button callback ourselves,
 # so the reading position can be saved before the app exits (src/platform.c).
-CFLAGS = -O2 -G0 -std=gnu11 -Wall -Wextra -DSDL_MAIN_HANDLED \
-         $(shell psp-pkg-config --cflags SDL2_ttf sdl2)
-LIBS   = $(shell psp-pkg-config --static --libs SDL2_ttf sdl2) \
-         -lpsprtc -lpsppower -lpspctrl -lm
+# pkg-config knows what SDL2 and SDL2_ttf need (FreeType, the GU libraries,
+# ...).  It also lists -pthread, which psp-gcc does not accept: threads are
+# part of the PSP's C library and need no flag.
+SDL_CFLAGS := $(filter-out -pthread,$(shell psp-pkg-config --cflags SDL2_ttf sdl2))
+SDL_LIBS   := $(filter-out -pthread,$(shell psp-pkg-config --static --libs SDL2_ttf sdl2))
+
+CFLAGS = -O2 -G0 -std=gnu11 -Wall -Wextra -DSDL_MAIN_HANDLED $(SDL_CFLAGS)
+LIBS   = $(SDL_LIBS) -lpsprtc -lpsppower -lpspctrl -lm
 
 BUILD_PRX       = 1
 # Do not ask for the extra memory of the PSP-2000 and later: the reader needs
