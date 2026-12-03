@@ -5,7 +5,7 @@
 #
 #   make -f desktop.mk            build/desktop/ao3reader
 #   make -f desktop.mk test       unit tests of the layout engine (no SDL needed)
-#   make -f desktop.mk shots      scripted run that saves screenshots (headless)
+#   make -f desktop.mk shots      end-to-end test: scripted run, checked, with screenshots
 #
 #   build/desktop/ao3reader DIR   run with DIR/books/ as the library
 #
@@ -45,8 +45,10 @@ $(BUILD)/test_layout: tests/test_layout.c $(CORE) $(HEADERS) | $(BUILD)
 test: $(BUILD)/test_layout
 	$(BUILD)/test_layout $(BUILD)
 
-# Runs tests/autotest.txt against the sample story with no window
-# (SDL's dummy video driver) and leaves BMP screenshots in build/shots/shots/.
+# End-to-end test: plays tests/autotest.txt against the sample story with no
+# window (SDL's dummy video driver), then compares what was on screen at each
+# stop with tests/autotest.expected.  The screenshots are left in
+# build/shots/shots/.
 shots: $(BUILD)/ao3reader
 	rm -rf build/shots
 	mkdir -p build/shots/books
@@ -54,6 +56,7 @@ shots: $(BUILD)/ao3reader
 	cp tests/autotest.txt build/shots/autotest.txt
 	SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software $(BUILD)/ao3reader build/shots
 	test -f build/shots/shots/done.txt
+	diff -u --strip-trailing-cr tests/autotest.expected build/shots/shots/states.txt
 
 $(BUILD):
 	mkdir -p $@

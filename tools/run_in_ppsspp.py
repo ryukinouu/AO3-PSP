@@ -3,7 +3,8 @@
 
 Installs the freshly built EBOOT.PBP, a story and an autotest script into
 PPSSPP's memory stick folder, starts the emulator, waits for the script to
-finish, and collects the screenshots it took as PNG files.
+finish, and collects the screenshots it took as PNG files.  With the default
+story and script it also checks the result against tests/autotest.expected.
 
     python tools/run_in_ppsspp.py --ppsspp C:/path/to/ppsspp_win
     python tools/run_in_ppsspp.py --ppsspp ... --story output/Some_Story --script my_script.txt
@@ -28,6 +29,9 @@ sys.path.insert(0, str(ROOT))
 from ao3psp.library import APP_FOLDER, find_eboot  # noqa: E402
 
 EXECUTABLES = ("PPSSPPWindows64.exe", "PPSSPPWindows.exe", "PPSSPPSDL", "ppsspp")
+SAMPLE_STORY = ROOT / "psp_reader" / "tests" / "sample_story"
+TOUR = ROOT / "psp_reader" / "tests" / "autotest.txt"
+EXPECTED = ROOT / "psp_reader" / "tests" / "autotest.expected"
 
 
 def convert_shots(shots: Path, out: Path, scale: int = 1) -> list[Path]:
@@ -53,7 +57,7 @@ def find_executable(ppsspp: Path) -> Path:
     raise SystemExit(f"No PPSSPP executable found in {ppsspp}")
 
 
-def install(app_dir: Path, eboot: Path, story: Path, script: Path) -> None:
+def install(app_dir: Path, eboot: Path, story: Path, script: Path, fresh: bool) -> None:
     books = app_dir / "books"
     books.mkdir(parents=True, exist_ok=True)
     shutil.copy2(eboot, app_dir / "EBOOT.PBP")
@@ -65,6 +69,9 @@ def install(app_dir: Path, eboot: Path, story: Path, script: Path) -> None:
         # like the downloader: never touch a bookmark that is already there
         if item.is_file() and item.name != "save.dat":
             shutil.copy2(item, target / item.name)
+    if fresh:
+        # the bundled sample story is a test fixture: the tour expects to find it unread
+        (target / "save.dat").unlink(missing_ok=True)
 
     shots = app_dir / "shots"
     if shots.is_dir():
@@ -76,8 +83,8 @@ def install(app_dir: Path, eboot: Path, story: Path, script: Path) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--ppsspp", type=Path, help="folder that contains the PPSSPP executable and memstick/")
-    ap.add_argument("--story", type=Path, default=ROOT / "psp_reader" / "tests" / "sample_story")
-    ap.add_argument("--script", type=Path, default=ROOT / "psp_reader" / "tests" / "autotest.txt")
+    ap.add_argument("--story", type=Path, default=SAMPLE_STORY)
+    ap.add_argument("--script", type=Path, default=TOUR)
     ap.add_argument("--out", type=Path, default=ROOT / "psp_reader" / "build" / "ppsspp_shots")
     ap.add_argument("--timeout", type=float, default=120.0, help="seconds to wait for the script to finish")
     ap.add_argument("--scale", type=int, default=1, help="enlarge the PNGs by this whole factor")
@@ -98,7 +105,8 @@ def main() -> int:
         raise SystemExit("EBOOT.PBP not found: build the reader first (see README).")
     exe = find_executable(args.ppsspp)
     app_dir = args.ppsspp / "memstick" / "PSP" / "GAME" / APP_FOLDER
-    install(app_dir, eboot, args.story, args.script)
+    standard = args.story.resolve() == SAMPLE_STORY.resolve() and args.script.resolve() == TOUR.resolve()
+    install(app_dir, eboot, args.story, args.script, fresh=standard)
     print(f"installed {eboot.name} and {args.story.name} into {app_dir}")
 
     done = app_dir / "shots" / "done.txt"
@@ -125,7 +133,25 @@ def main() -> int:
         print(log.read_text(encoding="utf-8", errors="replace").rstrip())
     written = convert_shots(app_dir / "shots", args.out, args.scale)
     print(f"--- {len(written)} screenshots in {args.out}")
-    return 0 if done.exists() and written else 1
+
+    ok = done.exists() and bool(written)
+    if standard:
+        # the standard tour has a known outcome: the same check `make -f desktop.mk shots` makes
+        states = app_dir / "shots" / "states.txt"
+        got = states.read_text(encoding="utf-8").splitlines() if states.exists() else []
+        want = EXPECTED.read_text(encoding="utf-8").splitlines()
+        if got == want:
+            print(f"--- all {len(want)} screens as expected")
+        else:
+            ok = False
+            print("--- screens differ from tests/autotest.expected:")
+            for number in range(max(len(got), len(want))):
+                a = got[number] if number < len(got) else "(missing)"
+                b = want[number] if number < len(want) else "(nothing)"
+                if a != b:
+                    print(f"    got:      {a}")
+                    print(f"    expected: {b}")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

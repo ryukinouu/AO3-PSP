@@ -1,0 +1,19 @@
+01_library: library, row 1 of 1, dark
+02_chapters: chapter list, row 1 of 5, no bookmark, dark
+03_about: about page, start, 16 px, dark
+04_reading_dark: chapter 1, start, 16 px, dark
+05_next_page: chapter 1, middle, 16 px, dark
+05a_back_to_page_one: chapter 1, start, 16 px, dark
+06_scrolled_three_lines: chapter 1, middle, 16 px, dark
+07_reading_light: chapter 1, middle, 16 px, light
+08_large_text: chapter 1, middle, 18 px, light, toast "Large"
+09_options: chapter 1, middle, 18 px, light, options open
+10_saved: chapter 1, middle, 16 px, light, toast "Progress saved"
+11_next_chapter_prompt: chapter 1, middle, 16 px, light, toast "Press again for the next chapter"
+12_messages_light: chapter 2, start, 16 px, light
+13_messages_dark: chapter 2, start, 16 px, dark
+14_messages_page_two: chapter 2, middle, 16 px, dark
+15_formatting: chapter 3, middle, 16 px, dark
+16_end_of_chapter: chapter 3, end, 16 px, dark
+17_chapters_with_bookmark: chapter list, row 5 of 5, bookmark in chapter 3, dark
+18_library_with_progress: library, row 1 of 1, dark

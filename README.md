@@ -267,8 +267,11 @@ for eleven faces, so `EBOOT.PBP` is the entire install.
 **The engine is testable off-device.** The layout engine takes glyph widths
 through a callback and has no SDL or PSP dependency; its unit tests use a
 fake font where every character is 10 px wide. The whole app also builds for
-desktop, and can be driven by a script that presses buttons and saves
-screenshots, which CI runs with no display attached.
+desktop and can be driven by a script that presses buttons, saves
+screenshots and records what is on screen at each stop (which chapter, how
+far in, text size, theme, the message shown). CI plays that script with no
+display attached and compares the record with an expected file, so "X opens
+the chapter" and "START saves the page" are tested on every push.
 
 ### Limits
 
@@ -288,7 +291,7 @@ cd psp_reader
 make -f desktop.mk test                      # reader: layout engine unit tests
 make -f desktop.mk                           # reader as a desktop program
 build/desktop/ao3reader path/to/AO3Reader    # folder that contains books/
-make -f desktop.mk shots                     # scripted run → screenshots, no window needed
+make -f desktop.mk shots                     # end-to-end test: scripted run, checked; saves screenshots
 ```
 
 The desktop build needs a C compiler, SDL2 and SDL2_ttf. Keys: arrows =
@@ -297,8 +300,8 @@ Tab = SELECT, `[` `]` = analog stick.
 
 The same script runs on the real build: `python tools/run_in_ppsspp.py
 --ppsspp path/to/ppsspp` installs `EBOOT.PBP` and the sample story into
-PPSSPP's memory stick, plays `psp_reader/tests/autotest.txt` and collects
-the screenshots.
+PPSSPP's memory stick, plays `psp_reader/tests/autotest.txt`, makes the same
+comparison and collects the screenshots.
 
 Repository layout:
 

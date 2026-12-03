@@ -309,6 +309,14 @@ static void set_theme(App *a, int id)
     a->dirty = true;
 }
 
+/* Write the settings if they changed.  Not during a scripted run: that
+ * starts from the defaults and leaves the user's choices alone. */
+static void store_settings(App *a)
+{
+    if (a->settings_dirty && !a->script.active) settings_save(&a->settings, platform_root());
+    a->settings_dirty = false;
+}
+
 /* Apply a change of text size or font to the open chapter.  Laying it out
  * again reads the file, which can fail (the Memory Stick was pulled): then
  * there is no chapter to show any more. */
@@ -880,10 +888,7 @@ static void tick(App *a)
         }
     }
     /* settings are written a moment after the last change, not on every press */
-    if (a->settings_dirty && (int32_t)(a->now - a->last_input_ms) > 1500) {
-        settings_save(&a->settings, platform_root());
-        a->settings_dirty = false;
-    }
+    if (a->settings_dirty && (int32_t)(a->now - a->last_input_ms) > 1500) store_settings(a);
 }
 
 /* ---- start-up and shutdown ----------------------------------------------- */
@@ -967,11 +972,14 @@ int main(int argc, char **argv)
     start_video(a);
     if (!fonts_init()) platform_fatal("Could not load the built-in fonts.");
 
-    settings_load(&a->settings, platform_root());
+    start_script(a);
+    if (a->script.active)
+        settings_defaults(&a->settings);    /* a scripted run always starts the same way */
+    else
+        settings_load(&a->settings, platform_root());
     ui_set_theme(a->settings.theme);
     if (!apply_fonts(a)) platform_fatal("Could not load the reading fonts.");
     a->clock_minute = -1;
-    start_script(a);
 
     a->screen = SCREEN_LOADING;
     present(a);
@@ -1025,7 +1033,7 @@ int main(int argc, char **argv)
 
     /* leaving: remember the page, then give everything back */
     save_progress(a, false);
-    if (a->settings_dirty) settings_save(&a->settings, platform_root());
+    store_settings(a);
     finish_script(a);
 
     reader_close(&a->reader);
