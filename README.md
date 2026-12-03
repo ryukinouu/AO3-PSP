@@ -30,22 +30,25 @@ The project has two halves that meet at a small, documented file format:
 
 ## Quick start
 
-You need Python 3.10+ and, to build the reader, Docker.
+You need Python 3.10+.
+
+**1. The downloader**
 
 ```sh
-# 1. the downloader
 python -m venv .venv
 .venv/Scripts/activate            # Windows  (macOS/Linux: source .venv/bin/activate)
 pip install -r requirements.txt
 python fetch_ao3.py               # opens the app
-
-# 2. the reader (produces psp_reader/EBOOT.PBP)
-docker run --rm -v "$PWD":/src -w /src/psp_reader pspdev/pspdev make
 ```
 
-Then, with the PSP connected in USB mode (or an emulator's memory stick folder
-selected), press **Install reader app** and **Send all stories to PSP** in the
-downloader. That is the whole workflow; the sections below are the details.
+**2. The reader.** Connect the PSP in USB mode (or pick an emulator's memory
+stick folder) and press **Install reader app** in the downloader. It fetches
+the [latest build](https://github.com/ryukinouu/AO3PSP/releases/tag/latest)
+and puts it in place; if you have [built the reader](#building-the-reader)
+yourself, your build is installed instead.
+
+**3.** Press **Send all stories to PSP**. That is the whole workflow; the
+sections below are the details.
 
 The PSP needs custom firmware (or any other way of running homebrew) to start
 an unsigned `EBOOT.PBP`.
@@ -116,6 +119,15 @@ them.
 
 ## The reader
 
+| | |
+| --- | --- |
+| ![The library](docs/screenshots/reader-library.png) | ![A story's chapter list, with a bookmark](docs/screenshots/reader-chapters.png) |
+| ![Reading in the dark theme](docs/screenshots/reader-dark.png) | ![Reading in the light theme](docs/screenshots/reader-light.png) |
+| ![A text-message conversation from a work skin](docs/screenshots/reader-messages.png) | ![The options panel](docs/screenshots/reader-options.png) |
+
+These are the PSP build's own screenshots, taken while it ran in PPSSPP. The
+story is a short original one that ships with the tests.
+
 | Button | Library and chapter list | While reading |
 | --- | --- | --- |
 | D-pad ↑ ↓ | Move | Scroll one line (hold to keep going) |
@@ -137,6 +149,10 @@ them.
   a chapter, press START, change chapter or quit, and quietly once a page has
   been on screen for a few seconds. The library shows how far through each
   story you are; *Continue reading* takes you back to the exact line.
+- **Pages end in sensible places.** A page stops at a whole line; a chat
+  bubble or short note moves to the next page instead of being cut in half,
+  and a heading is never left alone at the bottom. L always takes you back
+  to exactly the page R came from.
 - **Dark mode** is true black with off-white text; **light mode** is a warm
   paper colour. Authors' colours are kept, and adjusted when they would be
   unreadable on the current background.
@@ -190,8 +206,13 @@ docker run --rm -v "$PWD":/src -w /src/psp_reader pspdev/pspdev make
 
 The result is `psp_reader/EBOOT.PBP`. `make dist` additionally lays out
 `dist/AO3Reader/` ready to copy to `PSP/GAME/`, and `make clean` removes the
-build products. Every push is also built by GitHub Actions, which keeps the
-`EBOOT.PBP` as a downloadable artifact.
+build products.
+
+Every push is also built by GitHub Actions. When the tests and both builds
+pass on `main`, the workflow replaces the
+[latest build](https://github.com/ryukinouu/AO3PSP/releases/tag/latest)
+release with the new `EBOOT.PBP`, so that download is always the current
+code.
 
 ## How it works
 
@@ -245,6 +266,13 @@ one model.
 **The bookmark is a byte offset.** Not a page number, not a scroll position.
 Change the text size and the reader lays the chapter out again and finds the
 line containing that byte, so your place survives any setting change.
+
+**Pages are computed from the line index.** There is no fixed page height:
+each page ends at the last line that fits, pulled back so that a short box
+stays whole and a heading keeps the text under it. When a chapter opens the
+reader walks those breaks once and remembers where every page starts, which
+is what makes the footer's "7 / 165" exact and lets L undo R. Scrolling by
+lines or with the analog stick moves freely between those positions.
 
 **Text is drawn by the app, not by SDL_ttf.** SDL_ttf rasterises each glyph
 once; the reader keeps the 8-bit coverage bitmaps in a 1.5 MB arena behind a
@@ -301,7 +329,8 @@ Tab = SELECT, `[` `]` = analog stick.
 The same script runs on the real build: `python tools/run_in_ppsspp.py
 --ppsspp path/to/ppsspp` installs `EBOOT.PBP` and the sample story into
 PPSSPP's memory stick, plays `psp_reader/tests/autotest.txt`, makes the same
-comparison and collects the screenshots.
+comparison and collects the screenshots. With `--download` it tests the build
+that CI released, which needs no toolchain on your machine.
 
 Repository layout:
 
