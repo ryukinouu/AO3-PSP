@@ -22,10 +22,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y libsdl2-dev libsdl2-ttf-dev
+      # compiler diagnostics and failed checks become annotations on the run
+      - run: echo "::add-matcher::.github/problem-matchers.json"
       - name: Layout engine unit tests
         run: make -C psp_reader -f desktop.mk test
       - name: Scripted run of the whole app (no window)
         run: make -C psp_reader -f desktop.mk shots
+      - name: Log of the scripted run
+        if: always()
+        run: cat psp_reader/build/shots/shots/log.txt || true
       - uses: actions/upload-artifact@v4
         with:
           name: screenshots
@@ -37,7 +42,18 @@ jobs:
     container: pspdev/pspdev:latest
     steps:
       - uses: actions/checkout@v4
-      - run: make -C psp_reader dist
+      - run: echo "::add-matcher::.github/problem-matchers.json"
+      - name: Build EBOOT.PBP
+        shell: bash
+        run: |
+          set -o pipefail
+          make -k -C psp_reader dist 2>&1 | tee build.log
+      - name: First errors of a failed build
+        if: failure()
+        shell: bash
+        run: |
+          grep -m 9 -E "error|undefined reference|multiple definition|cannot find|No rule|No such file|not found" build.log \
+            | sed 's/^/::error::/' || true
       - uses: actions/upload-artifact@v4
         with:
           name: AO3Reader
