@@ -5,7 +5,8 @@ import pytest
 from ao3psp.ao3 import AdultContentError, RestrictedWorkError, WorkNotFoundError, parse_work
 from ao3psp.bundle import BundleOptions, write_bundle
 from ao3psp.fetch import BlockedError, BusyError, CancelledError, Fetcher
-from ao3psp.library import (delete_story, find_eboot, install_reader, list_stories,
+from ao3psp.library import (ReaderDownloadError, delete_story, download_reader, downloaded_reader,
+                            find_eboot, install_reader, list_stories,
                             resolve_books_dir, send_to_psp)
 from ao3psp.pipeline import Job, parse_inputs, run_job
 
@@ -203,3 +204,30 @@ def test_install_reader(tmp_path):
     books = resolve_books_dir(tmp_path / "stick")
     target = install_reader(eboot, books)
     assert target == books.parent / "EBOOT.PBP" and target.read_bytes() == b"\0PBP" and books.is_dir()
+
+
+def test_download_reader(tmp_path):
+    assert downloaded_reader(tmp_path) is None
+    asked = []
+
+    def get(url):
+        asked.append(url)
+        return b"\0PBP" + b"reader"
+
+    eboot = download_reader(tmp_path, get=get, url="https://example.invalid/EBOOT.PBP")
+    assert asked == ["https://example.invalid/EBOOT.PBP"]
+    assert eboot == downloaded_reader(tmp_path) and eboot.read_bytes() == b"\0PBPreader"
+    # a download is not a local build: building the reader takes precedence
+    assert find_eboot(tmp_path) is None
+
+    # an error page instead of the program: refused, and the earlier download stays
+    with pytest.raises(ReaderDownloadError):
+        download_reader(tmp_path, get=lambda url: b"<html>Not Found</html>")
+    assert eboot.read_bytes() == b"\0PBPreader"
+    assert [p.name for p in eboot.parent.iterdir()] == ["EBOOT.PBP"]
+
+    def offline(url):
+        raise ReaderDownloadError("no connection to the download site")
+
+    with pytest.raises(ReaderDownloadError, match="no connection"):
+        download_reader(tmp_path, get=offline)

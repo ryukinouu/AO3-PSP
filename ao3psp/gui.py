@@ -27,8 +27,9 @@ from . import __version__
 from .ao3 import AO3Error, AdultContentError
 from .bundle import BundleOptions
 from .fetch import CancelledError, Fetcher
-from .library import (Story, delete_story, find_eboot, find_memory_sticks, install_reader,
-                      list_stories, resolve_books_dir, send_to_psp)
+from .library import (ReaderDownloadError, Story, delete_story, download_reader, downloaded_reader,
+                      find_eboot, find_memory_sticks, install_reader, list_stories,
+                      resolve_books_dir, send_to_psp)
 from .pipeline import Job, parse_inputs, run_job
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -458,7 +459,7 @@ class App(ctk.CTk):
     def _update_send_state(self) -> None:
         ready = self._books_dir is not None and not self._busy()
         _enable(self.send_all_button, ready and bool(self._rows))
-        _enable(self.install_button, ready and find_eboot(PROJECT_ROOT) is not None, accent=False)
+        _enable(self.install_button, ready, accent=False)
         for row in self._rows:
             _enable(row.send_button, ready)
 
@@ -496,8 +497,12 @@ class App(ctk.CTk):
             self._run(lambda: self._send_worker(stories))
 
     def install_reader_app(self) -> None:
+        if self._busy() or self._books_dir is None:
+            return
         eboot = find_eboot(PROJECT_ROOT)
-        if eboot is None or self._books_dir is None:
+        if eboot is None:
+            # nothing built on this machine: fetch the latest released build
+            self._run(self._reader_worker)
             return
         try:
             target = install_reader(eboot, self._books_dir)
@@ -577,6 +582,28 @@ class App(ctk.CTk):
             put(("log", f"Sent “{story.title}” to the PSP.", "ok"))
         put(("finished", f"{sent} stor{'y' if sent == 1 else 'ies'} copied to {self._books_dir}"
              if sent else ""))
+
+    def _reader_worker(self) -> None:
+        put = self._events.put
+        put(("status", "Downloading the reader app…"))
+        try:
+            eboot = download_reader(PROJECT_ROOT)
+        except ReaderDownloadError as exc:
+            eboot = downloaded_reader(PROJECT_ROOT)
+            if eboot is None:
+                put(("log", f"Could not download the reader app: {exc}.", "bad"))
+                put(("finished", ""))
+                return
+            put(("log", f"Could not check for a newer reader app ({exc}); "
+                        "installing the one downloaded earlier.", "warn"))
+        try:
+            target = install_reader(eboot, self._books_dir)
+        except OSError as exc:
+            put(("log", f"Could not install the reader: {exc.strerror or exc}", "bad"))
+            put(("finished", ""))
+            return
+        put(("log", f"Reader installed: {target}", "ok"))
+        put(("finished", "Reader app installed"))
 
     # -- UI thread: apply events -------------------------------------------
 

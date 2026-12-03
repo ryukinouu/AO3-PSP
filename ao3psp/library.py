@@ -23,10 +23,16 @@ from typing import Callable, Optional
 from .bundle import read_meta
 
 __all__ = ["Story", "list_stories", "find_memory_sticks", "resolve_books_dir",
-           "send_to_psp", "delete_story", "install_reader", "APP_FOLDER"]
+           "send_to_psp", "delete_story", "find_eboot", "install_reader",
+           "download_reader", "downloaded_reader", "ReaderDownloadError",
+           "APP_FOLDER", "READER_URL"]
 
 APP_FOLDER = "AO3Reader"
 SAVE_FILE = "save.dat"
+
+# The reader as built by CI from the main branch (see .github/workflows/ci.yml).
+READER_URL = "https://github.com/ryukinouu/AO3PSP/releases/download/latest/EBOOT.PBP"
+PBP_MAGIC = b"\0PBP"
 
 
 @dataclass
@@ -175,13 +181,58 @@ def delete_story(story_dir: Path) -> None:
 
 
 def find_eboot(project_root: Path) -> Optional[Path]:
-    """Locate a built reader (EBOOT.PBP) to offer for installation."""
+    """Locate a reader (EBOOT.PBP) that was built on this machine."""
     for candidate in (project_root / "dist" / APP_FOLDER / "EBOOT.PBP",
                       project_root / "psp_reader" / "EBOOT.PBP",
                       project_root / "EBOOT.PBP"):
         if candidate.is_file():
             return candidate
     return None
+
+
+class ReaderDownloadError(Exception):
+    """The released reader could not be fetched; the message says why."""
+
+
+def _http_get(url: str) -> bytes:
+    import requests
+
+    from . import __version__
+
+    try:
+        response = requests.get(url, headers={"User-Agent": f"AO3PSP/{__version__}"}, timeout=60)
+    except requests.RequestException as exc:
+        raise ReaderDownloadError("no connection to the download site") from exc
+    if response.status_code != 200:
+        raise ReaderDownloadError(f"the download site answered {response.status_code}")
+    return response.content
+
+
+def downloaded_reader(project_root: Path) -> Optional[Path]:
+    """The reader fetched by an earlier `download_reader`, if there is one."""
+    path = Path(project_root) / "dist" / "latest" / "EBOOT.PBP"
+    return path if path.is_file() else None
+
+
+def download_reader(project_root: Path, get: Callable[[str], bytes] = _http_get,
+                    url: str = READER_URL) -> Path:
+    """Fetch the latest released reader into ``dist/latest/EBOOT.PBP``.
+
+    For people who have not built the reader themselves.  The previous
+    download is only replaced once the new one has arrived whole.
+    """
+    data = get(url)
+    if not data.startswith(PBP_MAGIC):
+        raise ReaderDownloadError("what was downloaded is not a PSP program")
+    target = Path(project_root) / "dist" / "latest" / "EBOOT.PBP"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_suffix(".part")
+    try:
+        partial.write_bytes(data)
+        os.replace(partial, target)
+    except OSError as exc:
+        raise ReaderDownloadError(exc.strerror or str(exc)) from exc
+    return target
 
 
 def install_reader(eboot: Path, books_dir: Path) -> Path:

@@ -7,6 +7,7 @@ finish, and collects the screenshots it took as PNG files.  With the default
 story and script it also checks the result against tests/autotest.expected.
 
     python tools/run_in_ppsspp.py --ppsspp C:/path/to/ppsspp_win
+    python tools/run_in_ppsspp.py --ppsspp ... --download      # the build CI released, no toolchain needed
     python tools/run_in_ppsspp.py --ppsspp ... --story output/Some_Story --script my_script.txt
     python tools/run_in_ppsspp.py --convert-only psp_reader/build/shots/shots   # just BMP -> PNG
 
@@ -26,7 +27,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from ao3psp.library import APP_FOLDER, find_eboot  # noqa: E402
+from ao3psp.library import (APP_FOLDER, ReaderDownloadError, download_reader,  # noqa: E402
+                            downloaded_reader, find_eboot)
 
 EXECUTABLES = ("PPSSPPWindows64.exe", "PPSSPPWindows.exe", "PPSSPPSDL", "ppsspp")
 SAMPLE_STORY = ROOT / "psp_reader" / "tests" / "sample_story"
@@ -89,6 +91,8 @@ def main() -> int:
     ap.add_argument("--timeout", type=float, default=120.0, help="seconds to wait for the script to finish")
     ap.add_argument("--scale", type=int, default=1, help="enlarge the PNGs by this whole factor")
     ap.add_argument("--keep-open", action="store_true", help="leave PPSSPP running afterwards")
+    ap.add_argument("--download", action="store_true",
+                    help="test the latest released build (fetched from GitHub) instead of a local one")
     ap.add_argument("--convert-only", type=Path, metavar="DIR",
                     help="only convert the BMP files in DIR to PNG (into --out)")
     args = ap.parse_args()
@@ -100,14 +104,20 @@ def main() -> int:
 
     if not args.ppsspp:
         ap.error("--ppsspp is required (or use --convert-only)")
-    eboot = find_eboot(ROOT)
+    if args.download:
+        try:
+            eboot = download_reader(ROOT)
+        except ReaderDownloadError as exc:
+            raise SystemExit(f"Could not download the reader: {exc}.")
+    else:
+        eboot = find_eboot(ROOT) or downloaded_reader(ROOT)
     if eboot is None:
-        raise SystemExit("EBOOT.PBP not found: build the reader first (see README).")
+        raise SystemExit("EBOOT.PBP not found: build the reader first (see README), or pass --download.")
     exe = find_executable(args.ppsspp)
     app_dir = args.ppsspp / "memstick" / "PSP" / "GAME" / APP_FOLDER
     standard = args.story.resolve() == SAMPLE_STORY.resolve() and args.script.resolve() == TOUR.resolve()
     install(app_dir, eboot, args.story, args.script, fresh=standard)
-    print(f"installed {eboot.name} and {args.story.name} into {app_dir}")
+    print(f"installed {eboot.relative_to(ROOT)} and {args.story.name} into {app_dir}")
 
     done = app_dir / "shots" / "done.txt"
     process = subprocess.Popen([str(exe), str(app_dir / "EBOOT.PBP")], cwd=str(args.ppsspp))
