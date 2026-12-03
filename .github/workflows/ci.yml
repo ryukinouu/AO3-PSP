@@ -28,9 +28,13 @@ jobs:
         run: make -C psp_reader -f desktop.mk test
       - name: Scripted run of the whole app (no window)
         run: make -C psp_reader -f desktop.mk shots
+      # what was on screen at each screenshot, as a notice on the run summary
       - name: Log of the scripted run
         if: always()
-        run: cat psp_reader/build/shots/shots/log.txt || true
+        run: |
+          log=psp_reader/build/shots/shots/log.txt
+          test -f "$log" || exit 0
+          echo "::notice title=Scripted run::$(awk '{ gsub(/%/, "%25"); printf "%s%%0A", $0 }' "$log")"
       - uses: actions/upload-artifact@v4
         with:
           name: screenshots

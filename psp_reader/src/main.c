@@ -210,16 +210,44 @@ static void script_step(Script *sc)
     sc->finished = true;
 }
 
+/* What is on screen, in words: the log of a scripted run can then be checked
+ * without looking at the pictures. */
+static void describe_screen(const App *a, char *out, size_t cap)
+{
+    const char *colours = a->settings.theme == THEME_LIGHT ? "light" : "dark";
+    int page = 0, total = 0;
+
+    switch (a->screen) {
+    case SCREEN_LIBRARY:
+        snprintf(out, cap, "library, row %d of %d, %s", a->lib_list.sel + 1, a->lib_list.count, colours);
+        break;
+    case SCREEN_CHAPTERS:
+        snprintf(out, cap, "chapter list, row %d of %d, %s", a->ch_list.sel + 1, a->ch_list.count, colours);
+        break;
+    case SCREEN_READER:
+        reader_pages(&a->reader, &page, &total);
+        snprintf(out, cap, "chapter %d, page %d of %d, y %d, byte %u, %d px, %s%s", a->chapter + 1,
+                 page, total, a->reader.target, (unsigned)reader_offset(&a->reader),
+                 text_sizes[a->settings.text_size], colours, a->options_open ? ", options open" : "");
+        break;
+    default:
+        snprintf(out, cap, "loading");
+        break;
+    }
+}
+
 static void save_shot(App *a, const Canvas *c)
 {
-    char dir[PATH_MAX_LEN], name[64], path[PATH_MAX_LEN];
+    char dir[PATH_MAX_LEN], name[64], path[PATH_MAX_LEN], what[160];
 
     path_join(dir, sizeof(dir), platform_root(), "shots/");
     snprintf(name, sizeof(name), "%s.bmp", a->script.shot);
     path_join(path, sizeof(path), dir, name);
-    if (path[0] && gfx_save_bmp(c, path))
-        app_log(a, "shot %s (frame %u, heap %ld, glyphs %d)", name, (unsigned)a->frame,
+    if (path[0] && gfx_save_bmp(c, path)) {
+        describe_screen(a, what, sizeof(what));
+        app_log(a, "shot %s: %s (frame %u, heap %ld, glyphs %d)", name, what, (unsigned)a->frame,
                 platform_heap_used(), fonts_cached_glyphs());
+    }
 }
 
 /* ---- settings ------------------------------------------------------------ */
