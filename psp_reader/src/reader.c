@@ -103,17 +103,82 @@ static bool at_end_at(const Reader *r, int target)
     return line_bottom(r, &r->layout.lines[last]) <= target + TEXT_H;
 }
 
+/* ---- where a page ends ---------------------------------------------------- */
+
+/* A box up to this tall (a chat bubble, a short note) is never cut in two by
+ * the bottom of the page.  A taller one breaks between lines as a paragraph
+ * does, which beats leaving most of a page empty to keep it whole. */
+#define KEEP_BOX_H  (TEXT_H / 2)
+#define KEEP_SCAN   24              /* more lines than such a box can have */
+
+static bool is_heading(const Line *ln)
+{
+    return ln->kind == LINE_TEXT && ln->base != BASE_BODY;
+}
+
+/* Would a page that ends before line i cut a box in two?  (The paragraphs of
+ * one box are separate runs of lines, sometimes with a gap between them.) */
+static bool box_open_before(const Layout *l, int i, int top)
+{
+    for (int q = i - 1; q >= top; q--) {
+        const Line *ln = &l->lines[q];
+
+        if (ln->flags & LF_BOX) return !(ln->flags & LF_BOX_LAST);
+        if (ln->kind != LINE_GAP) return false;
+    }
+    return false;
+}
+
+/* Index of the first line that a page resting at `target` leaves for the next
+ * one.  Normally that is the first line that does not fit, but a short box is
+ * not split and a heading is not left behind at the bottom of a page. */
+static int page_break(const Reader *r, int target)
+{
+    const Layout *l = &r->layout;
+    int top = top_line_at(r, target), bottom = target + TEXT_H;
+    int i, j, k, natural;
+    bool body = false;
+
+    if (l->count == 0) return 0;
+    i = layout_line_at_y(l, (uint32_t)MAX(bottom, 0));
+    if (line_bottom(r, &l->lines[i]) <= bottom) i++;
+    /* at the end of the chapter there is no next page to hold anything back for */
+    if (i >= l->count || top < 0 || at_end_at(r, target)) return i;
+    natural = i;
+
+    if (box_open_before(l, i, top)) {
+        j = i - 1;
+        while (j > top && !(l->lines[j].flags & LF_BOX_FIRST) && i - j < KEEP_SCAN) j--;
+        k = i;
+        while (k < l->count - 1 && !(l->lines[k].flags & LF_BOX_LAST) && k - i < KEEP_SCAN) k++;
+        if (j > top && (l->lines[j].flags & LF_BOX_FIRST) && (l->lines[k].flags & LF_BOX_LAST)
+            && line_bottom(r, &l->lines[k]) - (int)l->lines[j].y <= KEEP_BOX_H)
+            i = j;                      /* the whole box moves to the next page */
+    }
+
+    /* headings go with the text they introduce */
+    k = i;
+    for (;;) {
+        while (k > top && l->lines[k - 1].kind == LINE_GAP) k--;
+        if (k <= top + 1 || !is_heading(&l->lines[k - 1])) break;
+        i = --k;
+    }
+
+    /* ...unless that would leave nothing on this page except headings */
+    for (j = top; j < i && !body; j++)
+        body = l->lines[j].kind == LINE_RULE || (l->lines[j].kind == LINE_TEXT && !is_heading(&l->lines[j]));
+    return body ? i : natural;
+}
+
 /* Where the page after the one at `target` starts, or -1 if that one is the
  * last.  Always further down than `target`. */
 static int page_after(const Reader *r, int target)
 {
     const Layout *l = &r->layout;
-    int top = top_line_at(r, target), bottom = target + TEXT_H, i;
+    int top = top_line_at(r, target), i;
 
     if (top < 0 || at_end_at(r, target)) return -1;
-    /* the first line that is not completely on this page starts the next one */
-    i = layout_line_at_y(l, (uint32_t)bottom);
-    if (line_bottom(r, &l->lines[i]) <= bottom) i++;
+    i = page_break(r, target);
     /* a rule that did not fit opens the next page, so it is never skipped */
     while (i < l->count && l->lines[i].kind == LINE_GAP) i++;
     if (i < l->count && l->lines[i].kind == LINE_RULE && (int)l->lines[i].y > target)
@@ -345,14 +410,29 @@ bool reader_page(Reader *r, int dir)
             /* on a page boundary: back to where that page was entered from,
              * so that L undoes R exactly */
             r->target = r->pages[k - 1];
-        } else if (want <= 0) {
-            r->target = 0;
         } else {
-            /* in between (after scrolling by lines): the earliest line from
-             * which everything down to the current top fits a page */
-            i = text_line(r, first_line_from(r, want), +1);
-            if (i < 0 || (int)l->lines[i].y >= r->target) i = text_line(r, top - 1, -1);
-            r->target = i < 0 ? 0 : (int)l->lines[i].y;
+            /* in between (after scrolling by lines): the earliest place from
+             * which one page shows everything above the current top.  A page
+             * can end early (see page_break), so try later starts until one
+             * reaches. */
+            int start = 0;
+
+            if (want > 0) {
+                i = text_line(r, first_line_from(r, want), +1);
+                start = i < 0 ? -1 : (int)l->lines[i].y;
+            }
+            while (start >= 0 && start < r->target) {
+                int next = page_after(r, start);
+
+                if (next < 0 || next >= r->target) break;
+                i = text_line(r, top_line_at(r, start) + 1, +1);
+                start = i < 0 ? -1 : (int)l->lines[i].y;
+            }
+            if (start < 0 || start >= r->target) {
+                i = text_line(r, top - 1, -1);
+                start = i < 0 ? 0 : (int)l->lines[i].y;
+            }
+            r->target = start;
         }
     }
     r->free_scroll = false;
@@ -517,21 +597,22 @@ void reader_draw(Reader *r, Canvas *c)
     const Layout *l = &r->layout;
     bool resting = r->scroll == r->target && !r->free_scroll;
     int origin = TEXT_TOP - r->scroll;
-    int i;
+    int i, stop;
 
     if (!r->open || l->count == 0) return;
     gfx_set_clip(c, 0, 0, SCREEN_W, VIEW_BOTTOM);
     i = layout_line_at_y(l, (uint32_t)MAX(r->scroll, 0));
     if (!resting && i > 0) i--;         /* its bottom padding may still be in view */
+    /* a page at rest ends where the next one begins: with a whole line, a
+     * whole bubble, and no heading left dangling */
+    stop = resting ? page_break(r, r->target) : l->count;
 
-    for (; i < l->count; i++) {
+    for (; i < stop; i++) {
         const Line *ln = &l->lines[i];
         int sy = origin + (int)ln->y;
         int pad = (ln->flags & LF_BOX_FIRST) ? r->cfg.box_pad_y : 0;
 
         if (sy - ln->pre - pad >= VIEW_BOTTOM) break;
-        /* a page at rest ends with its last whole line, never half of one */
-        if (resting && origin + line_bottom(r, ln) > TEXT_TOP + TEXT_H) break;
 
         draw_decor(r, c, ln, sy);
         if (ln->kind == LINE_TEXT)

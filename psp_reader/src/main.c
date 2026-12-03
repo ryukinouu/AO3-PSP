@@ -722,7 +722,8 @@ static void draw_chapters(App *a, Canvas *c)
             bool marked = a->has_mark && a->mark.chapter == chapter;
 
             if (marked) {
-                ui_text(c, FONT_UI_SMALL, 8, baseline, GLYPH_BULLET, theme.accent);
+                /* a bar at the row's edge, clear of the chapter number */
+                gfx_fill_rect(c, 9, y + 5, 3, CH_ROW_H - 11, theme.accent);
                 snprintf(buf, sizeof(buf), "%d%%", a->mark.chapter_permille / 10);
             } else if (a->book.chapters[chapter].words > 0) {
                 char count[24];
@@ -813,7 +814,7 @@ static void draw_options(App *a, Canvas *c)
                  heap / (1024 * 1024), heap % (1024 * 1024) * 10 / (1024 * 1024));
     else
         snprintf(info, sizeof(info), APP_NAME " " APP_VERSION);
-    ui_text(c, FONT_UI_SMALL, x + 18, y + 163, info, theme.faint);
+    ui_text(c, FONT_UI_SMALL, x + 18, y + 163, info, theme.dim);
 }
 
 static void draw(App *a, Canvas *c)
