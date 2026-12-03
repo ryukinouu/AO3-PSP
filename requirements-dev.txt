@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest>=8
+fonttools>=4.50      # tools/build_fonts.py
+pillow>=10           # tools/gui_screenshot.py, tools/make_icons.py

@@ -1,0 +1,639 @@
+"""The desktop application: paste AO3 links, get stories onto the PSP.
+
+Layout
+    left   "Add stories"  - paste links / import saved HTML, options, progress, activity log
+    right  "Library"      - downloaded stories, and sending them to a memory stick
+
+All network and disk work happens on a worker thread; the UI thread only
+drains a queue of events, so the window never freezes while AO3 makes us wait.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import sys
+import threading
+import time
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox
+from typing import Callable, Optional
+
+import customtkinter as ctk
+
+from . import __version__
+from .ao3 import AO3Error, AdultContentError
+from .bundle import BundleOptions
+from .fetch import CancelledError, Fetcher
+from .library import (Story, delete_story, find_eboot, find_memory_sticks, install_reader,
+                      list_stories, resolve_books_dir, send_to_psp)
+from .pipeline import Job, parse_inputs, run_job
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+# (light mode, dark mode)
+ACCENT = ("#990000", "#B43A3A")
+ACCENT_HOVER = ("#7A0000", "#953030")
+CARD = ("#FFFFFF", "#232326")
+PAGE = ("#F3F1EC", "#18181A")
+MUTED = ("#6B6B6B", "#9A9A9E")
+ROW = ("#F7F5F1", "#2B2B2F")
+DISABLED = ("#D9D5CC", "#3A3A3F")
+DISABLED_TEXT = ("#9A968E", "#77777C")
+OK = ("#1E7B34", "#6CCB7F")
+BAD = ("#B00020", "#FF8A8A")
+WARN = ("#8A5A00", "#E5B769")
+
+
+# ---------------------------------------------------------------------------
+# settings
+# ---------------------------------------------------------------------------
+
+def _settings_path() -> Path:
+    if sys.platform == "win32":
+        base = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return base / "AO3PSP" / "settings.json"
+
+
+class Settings:
+    """Small JSON-backed preferences store."""
+
+    DEFAULTS = {
+        "output_dir": "",
+        "psp_dir": "",
+        "include_notes": True,
+        "ascii_punctuation": False,
+        "allow_adult": False,
+        "auto_send": False,
+        "appearance": "System",
+    }
+
+    def __init__(self, path: Optional[Path] = None) -> None:
+        self.path = path or _settings_path()
+        self.data = dict(self.DEFAULTS)
+        try:
+            loaded = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                self.data.update({k: v for k, v in loaded.items() if k in self.DEFAULTS})
+        except (OSError, ValueError):
+            pass
+
+    def __getitem__(self, key: str):
+        return self.data[key]
+
+    def __setitem__(self, key: str, value) -> None:
+        if self.data.get(key) != value:
+            self.data[key] = value
+            self.save()
+
+    def save(self) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(json.dumps(self.data, indent=2), encoding="utf-8")
+        except OSError:
+            pass                      # preferences are a convenience, never fatal
+
+
+# ---------------------------------------------------------------------------
+# widgets
+# ---------------------------------------------------------------------------
+
+class StoryRow(ctk.CTkFrame):
+    """One story in the library list."""
+
+    def __init__(self, master, story: Story, on_send: Callable[[Story], None],
+                 on_delete: Callable[[Story], None], can_send: bool) -> None:
+        super().__init__(master, fg_color=ROW, corner_radius=8)
+        self.story = story
+        self.grid_columnconfigure(0, weight=1)
+
+        title = ctk.CTkLabel(self, text=story.title, anchor="w", justify="left",
+                             font=ctk.CTkFont(size=14, weight="bold"), wraplength=300)
+        title.grid(row=0, column=0, sticky="ew", padx=(12, 8), pady=(8, 0))
+
+        author = ctk.CTkLabel(self, text="by " + (story.author or "Anonymous"), anchor="w",
+                              justify="left", height=18, font=ctk.CTkFont(size=12), wraplength=300)
+        author.grid(row=1, column=0, sticky="ew", padx=(12, 8))
+        bits = [f"{story.chapters} chapter{'s' if story.chapters != 1 else ''}",
+                f"{story.words:,} words"]
+        if story.status:
+            bits.append(story.status)
+        sub = ctk.CTkLabel(self, text="  ·  ".join(bits), anchor="w", justify="left", height=18,
+                           text_color=MUTED, font=ctk.CTkFont(size=12), wraplength=300)
+        sub.grid(row=2, column=0, sticky="ew", padx=(12, 8), pady=(0, 8))
+        self._labels = (title, author, sub)
+
+        self.send_button = ctk.CTkButton(
+            self, text="Send to PSP", width=96, height=28, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+            command=lambda: on_send(story))
+        _enable(self.send_button, can_send)
+        self.send_button.grid(row=0, column=1, rowspan=3, padx=(0, 6), pady=8)
+        remove = ctk.CTkButton(
+            self, text="Remove", width=70, height=28, fg_color="transparent", border_width=1,
+            text_color=MUTED, border_color=MUTED, hover_color=("#E6E2DA", "#3A3A3F"),
+            command=lambda: on_delete(story))
+        remove.grid(row=0, column=2, rowspan=3, padx=(0, 10), pady=8)
+
+    def set_wrap(self, width: int) -> None:
+        for label in self._labels:
+            label.configure(wraplength=max(120, width))
+
+
+# ---------------------------------------------------------------------------
+# the application
+# ---------------------------------------------------------------------------
+
+class App(ctk.CTk):
+    def __init__(self, output_dir: Optional[Path] = None, settings: Optional[Settings] = None) -> None:
+        self.settings = settings or Settings()
+        ctk.set_appearance_mode(self.settings["appearance"])
+        super().__init__(fg_color=PAGE)
+
+        if output_dir is not None and not self.settings["output_dir"]:
+            self.settings["output_dir"] = str(output_dir)
+        self.output_dir = Path(self.settings["output_dir"] or (PROJECT_ROOT / "output"))
+
+        self.title("AO3 to PSP")
+        self.geometry("1040x700")
+        self.minsize(900, 600)
+
+        self._events: queue.Queue = queue.Queue()
+        self._worker: Optional[threading.Thread] = None
+        self._cancel = threading.Event()
+        self._rows: list[StoryRow] = []
+        self._books_dir: Optional[Path] = None
+
+        self.grid_columnconfigure(0, weight=5, uniform="cols")
+        self.grid_columnconfigure(1, weight=6, uniform="cols")
+        self.grid_rowconfigure(1, weight=1)
+
+        self._build_header()
+        self._build_add_panel()
+        self._build_library_panel()
+
+        self._set_target(self.settings["psp_dir"], announce=False)
+        self.refresh_library()
+        self.bind("<Control-Return>", lambda e: self.start_download())
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(80, self._drain_events)
+        self.log("Ready. Paste an AO3 link and press Download.", "muted")
+
+    # -- construction ------------------------------------------------------
+
+    def _build_header(self) -> None:
+        header = ctk.CTkFrame(self, fg_color="transparent")
+        header.grid(row=0, column=0, columnspan=2, sticky="ew", padx=20, pady=(16, 6))
+        header.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(header, text="AO3 → PSP", font=ctk.CTkFont(size=24, weight="bold"),
+                     text_color=ACCENT).grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(header, text="Download stories from Archive of Our Own and read them on your PSP",
+                     text_color=MUTED, font=ctk.CTkFont(size=13)
+                     ).grid(row=0, column=1, sticky="w", padx=14, pady=(6, 0))
+        self.appearance = ctk.CTkSegmentedButton(
+            header, values=["Light", "Dark", "System"], command=self._set_appearance,
+            selected_color=ACCENT, selected_hover_color=ACCENT_HOVER)
+        self.appearance.set(self.settings["appearance"])
+        self.appearance.grid(row=0, column=2, sticky="e")
+
+    def _card(self, column: int, title: str) -> ctk.CTkFrame:
+        card = ctk.CTkFrame(self, fg_color=CARD, corner_radius=14)
+        pad = (20, 8) if column == 0 else (8, 20)
+        card.grid(row=1, column=column, sticky="nsew", padx=pad, pady=(6, 20))
+        card.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(card, text=title, font=ctk.CTkFont(size=16, weight="bold"), anchor="w"
+                     ).grid(row=0, column=0, sticky="ew", padx=18, pady=(14, 2))
+        return card
+
+    def _build_add_panel(self) -> None:
+        card = self._card(0, "Add stories")
+        card.grid_rowconfigure(7, weight=1)
+
+        ctk.CTkLabel(card, text="Paste AO3 links here, one per line", text_color=MUTED, anchor="w",
+                     font=ctk.CTkFont(size=12)).grid(row=1, column=0, sticky="ew", padx=18)
+        self.links = ctk.CTkTextbox(card, height=96, wrap="none", border_width=1,
+                                    font=ctk.CTkFont(size=13))
+        self.links.grid(row=2, column=0, sticky="ew", padx=18, pady=(4, 8))
+
+        buttons = ctk.CTkFrame(card, fg_color="transparent")
+        buttons.grid(row=3, column=0, sticky="ew", padx=18)
+        buttons.grid_columnconfigure(0, weight=1)
+        self.download_button = ctk.CTkButton(
+            buttons, text="Download", height=38, font=ctk.CTkFont(size=14, weight="bold"),
+            fg_color=ACCENT, hover_color=ACCENT_HOVER, command=self.start_download)
+        self.download_button.grid(row=0, column=0, sticky="ew")
+        ctk.CTkButton(buttons, text="Paste", width=70, height=38, fg_color="transparent",
+                      border_width=1, text_color=("gray20", "gray85"), border_color=MUTED,
+                      hover_color=("#E6E2DA", "#3A3A3F"), command=self._paste
+                      ).grid(row=0, column=1, padx=(8, 0))
+        ctk.CTkButton(buttons, text="Import HTML file…", width=140, height=38,
+                      fg_color="transparent", border_width=1, text_color=("gray20", "gray85"),
+                      border_color=MUTED, hover_color=("#E6E2DA", "#3A3A3F"),
+                      command=self.import_files).grid(row=0, column=2, padx=(8, 0))
+
+        options = ctk.CTkFrame(card, fg_color="transparent")
+        options.grid(row=4, column=0, sticky="ew", padx=18, pady=(12, 0))
+        self.opt_notes = self._check(options, "Include author's notes and chapter summaries",
+                                     "include_notes", 0)
+        self.opt_ascii = self._check(options, "Plain ASCII punctuation (straight quotes, -- and ...)",
+                                     "ascii_punctuation", 1)
+        self.opt_adult = self._check(options, "Allow adult-rated works (I confirm I want to view them)",
+                                     "allow_adult", 2)
+        self.opt_send = self._check(options, "Send to the PSP automatically after downloading",
+                                    "auto_send", 3)
+
+        self.progress = ctk.CTkProgressBar(card, height=8, progress_color=ACCENT)
+        self.progress.set(0)
+        self.progress.grid(row=5, column=0, sticky="ew", padx=18, pady=(14, 4))
+        self.status = ctk.CTkLabel(card, text="", anchor="w", justify="left", text_color=MUTED,
+                                   font=ctk.CTkFont(size=12), wraplength=380)
+        self.status.grid(row=6, column=0, sticky="ew", padx=18)
+
+        self.activity = ctk.CTkTextbox(card, wrap="word", border_width=0, fg_color=ROW,
+                                       font=ctk.CTkFont(size=12), state="disabled")
+        self.activity.grid(row=7, column=0, sticky="nsew", padx=18, pady=(8, 16))
+        for tag, color in (("ok", OK), ("bad", BAD), ("warn", WARN), ("muted", MUTED)):
+            self.activity.tag_config(tag, foreground=color[0])
+        self._log_colors = {"ok": OK, "bad": BAD, "warn": WARN, "muted": MUTED}
+        card.bind("<Configure>", lambda e: self.status.configure(wraplength=max(200, e.width - 40)))
+
+    def _check(self, parent, text: str, key: str, row: int) -> ctk.CTkCheckBox:
+        var = tk.BooleanVar(value=bool(self.settings[key]))
+        box = ctk.CTkCheckBox(parent, text=text, variable=var, checkbox_width=18, checkbox_height=18,
+                              fg_color=ACCENT, hover_color=ACCENT_HOVER, font=ctk.CTkFont(size=12),
+                              command=lambda: self.settings.__setitem__(key, bool(var.get())))
+        box.grid(row=row, column=0, sticky="w", pady=3)
+        box.var = var
+        return box
+
+    def _build_library_panel(self) -> None:
+        card = self._card(1, "Library")
+        card.grid_rowconfigure(2, weight=1)
+
+        top = ctk.CTkFrame(card, fg_color="transparent")
+        top.grid(row=1, column=0, sticky="ew", padx=18)
+        top.grid_columnconfigure(0, weight=1)
+        self.folder_label = ctk.CTkLabel(top, text="", text_color=MUTED, anchor="w",
+                                         font=ctk.CTkFont(size=12))
+        self.folder_label.grid(row=0, column=0, sticky="ew")
+        for col, (text, cmd) in enumerate((("Open", self._open_output), ("Change…", self._change_output)), 1):
+            ctk.CTkButton(top, text=text, width=70, height=26, fg_color="transparent", border_width=1,
+                          text_color=("gray20", "gray85"), border_color=MUTED,
+                          hover_color=("#E6E2DA", "#3A3A3F"), command=cmd
+                          ).grid(row=0, column=col, padx=(6, 0))
+
+        self.story_list = ctk.CTkScrollableFrame(card, fg_color="transparent")
+        self.story_list.grid(row=2, column=0, sticky="nsew", padx=10, pady=(8, 4))
+        self.story_list.grid_columnconfigure(0, weight=1)
+        self.empty_label = ctk.CTkLabel(
+            self.story_list, text="No stories yet.\nDownloaded stories will appear here.",
+            text_color=MUTED, font=ctk.CTkFont(size=13), justify="center")
+        self.story_list.bind("<Configure>", self._on_list_resize)
+
+        psp = ctk.CTkFrame(card, fg_color=ROW, corner_radius=10)
+        psp.grid(row=3, column=0, sticky="ew", padx=18, pady=(4, 16))
+        psp.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(psp, text="PSP", font=ctk.CTkFont(size=13, weight="bold")
+                     ).grid(row=0, column=0, padx=(12, 8), pady=(10, 0), sticky="w")
+        self.target_menu = ctk.CTkOptionMenu(
+            psp, values=["Not set"], command=self._on_target_menu, height=28, dynamic_resizing=False,
+            fg_color=("#E3DFD6", "#3A3A3F"), button_color=("#CFCABF", "#4A4A50"),
+            button_hover_color=("#BDB7AA", "#5A5A60"), text_color=("gray15", "gray90"))
+        self.target_menu.grid(row=0, column=1, sticky="ew", pady=(10, 0))
+        ctk.CTkButton(psp, text="Rescan", width=64, height=28, fg_color="transparent", border_width=1,
+                      text_color=("gray20", "gray85"), border_color=MUTED,
+                      hover_color=("#E6E2DA", "#3A3A3F"), command=lambda: self._refresh_targets(True)
+                      ).grid(row=0, column=2, padx=(6, 12), pady=(10, 0))
+        self.target_label = ctk.CTkLabel(psp, text="", text_color=MUTED, anchor="w", justify="left",
+                                         font=ctk.CTkFont(size=11), wraplength=420)
+        self.target_label.grid(row=1, column=0, columnspan=3, sticky="ew", padx=12, pady=(2, 6))
+        actions = ctk.CTkFrame(psp, fg_color="transparent")
+        actions.grid(row=2, column=0, columnspan=3, sticky="ew", padx=12, pady=(0, 10))
+        actions.grid_columnconfigure(0, weight=1)
+        self.send_all_button = ctk.CTkButton(actions, text="Send all stories to PSP", height=30,
+                                             fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                                             command=self.send_all)
+        self.send_all_button.grid(row=0, column=0, sticky="ew")
+        self.install_button = ctk.CTkButton(
+            actions, text="Install reader app", width=130, height=30, fg_color="transparent",
+            border_width=1, text_color=("gray20", "gray85"), border_color=MUTED,
+            hover_color=("#E6E2DA", "#3A3A3F"), command=self.install_reader_app)
+        self.install_button.grid(row=0, column=1, padx=(8, 0))
+        self._refresh_targets(False)
+
+    # -- small helpers -----------------------------------------------------
+
+    def _set_appearance(self, mode: str) -> None:
+        ctk.set_appearance_mode(mode)
+        self.settings["appearance"] = mode
+        self.after(50, self._recolor_log)
+
+    def _recolor_log(self) -> None:
+        dark = ctk.get_appearance_mode() == "Dark"
+        for tag, color in self._log_colors.items():
+            self.activity.tag_config(tag, foreground=color[1 if dark else 0])
+
+    def log(self, message: str, tag: str = "") -> None:
+        self._recolor_log()
+        self.activity.configure(state="normal")
+        stamp = time.strftime("%H:%M")
+        self.activity.insert("end", f"{stamp}  ", "muted")
+        self.activity.insert("end", message + "\n", tag or ())
+        self.activity.see("end")
+        self.activity.configure(state="disabled")
+
+    def set_status(self, text: str) -> None:
+        self.status.configure(text=text)
+
+    def _busy(self) -> bool:
+        return self._worker is not None and self._worker.is_alive()
+
+    def _paste(self) -> None:
+        try:
+            text = self.clipboard_get()
+        except tk.TclError:
+            return
+        current = self.links.get("1.0", "end").strip()
+        self.links.insert("end", ("\n" if current else "") + text.strip() + "\n")
+
+    def _open_output(self) -> None:
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        if sys.platform == "win32":
+            os.startfile(self.output_dir)                           # noqa: S606
+        else:
+            import subprocess
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(self.output_dir)])
+
+    def _change_output(self) -> None:
+        chosen = filedialog.askdirectory(title="Choose the library folder",
+                                         initialdir=str(self.output_dir if self.output_dir.exists()
+                                                        else PROJECT_ROOT))
+        if chosen:
+            self.output_dir = Path(chosen)
+            self.settings["output_dir"] = chosen
+            self.refresh_library()
+
+    # -- library -----------------------------------------------------------
+
+    def refresh_library(self) -> None:
+        for row in self._rows:
+            row.destroy()
+        self._rows = []
+        self.folder_label.configure(text=_shorten(str(self.output_dir), 52))
+        stories = list_stories(self.output_dir)
+        if not stories:
+            self.empty_label.grid(row=0, column=0, pady=60)
+        else:
+            self.empty_label.grid_forget()
+        for i, story in enumerate(stories):
+            row = StoryRow(self.story_list, story, self.send_one, self.remove_story,
+                           can_send=self._books_dir is not None)
+            row.grid(row=i, column=0, sticky="ew", padx=4, pady=4)
+            self._rows.append(row)
+        self._update_send_state()
+        self.after(30, lambda: self._on_list_resize(None))
+
+    def _on_list_resize(self, _event) -> None:
+        width = self.story_list.winfo_width() - 230
+        for row in self._rows:
+            row.set_wrap(width)
+
+    def remove_story(self, story: Story) -> None:
+        if not messagebox.askyesno("Remove story", f"Remove “{story.title}” from the library?\n\n"
+                                   "This deletes the downloaded files on this computer. "
+                                   "Copies already on the PSP are not touched.", parent=self):
+            return
+        try:
+            delete_story(story.path)
+        except OSError as exc:
+            self.log(f"Could not remove {story.title}: {exc}", "bad")
+        self.refresh_library()
+
+    # -- PSP target --------------------------------------------------------
+
+    def _refresh_targets(self, announce: bool) -> None:
+        self._sticks = find_memory_sticks()
+        values = [f"{stick}  (memory stick)" for stick in self._sticks]
+        custom = self.settings["psp_dir"]
+        if custom and all(str(s) != custom for s in self._sticks):
+            values.append(custom)
+        values.append("Choose folder…")
+        self.target_menu.configure(values=values)
+        if announce:
+            found = len(self._sticks)
+            self.log(f"Found {found} memory stick{'s' if found != 1 else ''}."
+                     if found else "No PSP memory stick found. Connect the PSP in USB mode, "
+                                   "or choose a folder (for PPSSPP: its memstick folder).", "muted")
+            if found and not self.settings["psp_dir"]:
+                self._set_target(str(self._sticks[0]))
+
+    def _on_target_menu(self, choice: str) -> None:
+        if choice.startswith("Choose folder"):
+            chosen = filedialog.askdirectory(
+                title="Choose the memory stick (or PPSSPP's memstick folder)")
+            self._set_target(chosen or self.settings["psp_dir"])
+        else:
+            self._set_target(choice.split("  (memory stick)")[0])
+
+    def _set_target(self, folder: str, announce: bool = True) -> None:
+        if folder:
+            self._books_dir = resolve_books_dir(Path(folder))
+            self.settings["psp_dir"] = folder
+            self.target_menu.set(_shorten(folder, 38))
+            self.target_label.configure(text=f"Stories go to  {self._books_dir}")
+            if announce:
+                self.log(f"PSP folder set to {self._books_dir}", "muted")
+        else:
+            self._books_dir = None
+            self.target_menu.set("Not set")
+            self.target_label.configure(
+                text="Connect your PSP with USB mode on, then press Rescan - or choose a folder.")
+        self._update_send_state()
+
+    def _update_send_state(self) -> None:
+        ready = self._books_dir is not None and not self._busy()
+        _enable(self.send_all_button, ready and bool(self._rows))
+        _enable(self.install_button, ready and find_eboot(PROJECT_ROOT) is not None, accent=False)
+        for row in self._rows:
+            _enable(row.send_button, ready)
+
+    # -- starting work -----------------------------------------------------
+
+    def start_download(self) -> None:
+        if self._busy():
+            self._cancel.set()
+            self.set_status("Cancelling…")
+            return
+        jobs = parse_inputs(self.links.get("1.0", "end"))
+        if not jobs:
+            self.set_status("Paste at least one AO3 work link first.")
+            return
+        self.links.delete("1.0", "end")
+        self._run(lambda: self._download_worker(jobs))
+
+    def import_files(self) -> None:
+        if self._busy():
+            return
+        names = filedialog.askopenfilenames(
+            title="Choose files saved with AO3's Download > HTML button",
+            filetypes=[("AO3 HTML download", "*.html *.htm"), ("All files", "*.*")])
+        jobs = [Job(label=Path(n).name, file=Path(n)) for n in names]
+        if jobs:
+            self._run(lambda: self._download_worker(jobs))
+
+    def send_one(self, story: Story) -> None:
+        if not self._busy() and self._books_dir is not None:
+            self._run(lambda: self._send_worker([story]))
+
+    def send_all(self) -> None:
+        if not self._busy() and self._books_dir is not None:
+            stories = [row.story for row in self._rows]
+            self._run(lambda: self._send_worker(stories))
+
+    def install_reader_app(self) -> None:
+        eboot = find_eboot(PROJECT_ROOT)
+        if eboot is None or self._books_dir is None:
+            return
+        try:
+            target = install_reader(eboot, self._books_dir)
+        except OSError as exc:
+            self.log(f"Could not install the reader: {exc}", "bad")
+            return
+        self.log(f"Reader installed: {target}", "ok")
+
+    def _run(self, target: Callable[[], None]) -> None:
+        self._cancel = threading.Event()
+        self.download_button.configure(text="Cancel")
+        self.progress.set(0)
+        self._worker = threading.Thread(target=target, daemon=True)
+        self._worker.start()
+        self._update_send_state()
+
+    # -- worker threads (no Tk calls in here: only self._events.put) --------
+
+    def _download_worker(self, jobs: list[Job]) -> None:
+        put = self._events.put
+        options = BundleOptions(include_notes=bool(self.settings["include_notes"]),
+                                ascii_punctuation=bool(self.settings["ascii_punctuation"]))
+        allow_adult = bool(self.settings["allow_adult"])
+        auto_send = bool(self.settings["auto_send"]) and self._books_dir is not None
+        fetcher = Fetcher(on_status=lambda m: put(("status", m)), cancel=self._cancel)
+        done = 0
+        for index, job in enumerate(jobs):
+            if self._cancel.is_set():
+                break
+            put(("job", index, len(jobs), job.label))
+            try:
+                result = run_job(
+                    job, self.output_dir, options, fetcher=fetcher, allow_adult=allow_adult,
+                    on_status=lambda m: put(("status", m)),
+                    on_progress=lambda i, n, k=index: put(("progress", (k + i / n) / len(jobs))))
+            except CancelledError:
+                put(("log", "Cancelled.", "muted"))
+                break
+            except AdultContentError as exc:
+                put(("log", f"{job.label}: {exc}", "warn"))
+                continue
+            except AO3Error as exc:
+                put(("log", f"{job.label}: {exc}", "bad"))
+                continue
+            except Exception as exc:                                  # noqa: BLE001
+                put(("log", f"{job.label}: unexpected error: {exc!r}", "bad"))
+                continue
+            done += 1
+            verb = "Updated" if result.updated_existing else "Saved"
+            put(("log", f"{verb} “{result.title}” by {result.author} - "
+                        f"{result.chapters} chapters, {result.words:,} words", "ok"))
+            for warning in result.warnings:
+                put(("log", warning, "warn"))
+            put(("refresh",))
+            if auto_send:
+                try:
+                    send_to_psp(result.path, self._books_dir)
+                    put(("log", f"Sent “{result.title}” to the PSP.", "ok"))
+                except OSError as exc:
+                    put(("log", f"Could not copy to the PSP: {exc}", "bad"))
+        put(("finished", f"{done} of {len(jobs)} downloaded." if len(jobs) > 1 else ""))
+
+    def _send_worker(self, stories: list[Story]) -> None:
+        put = self._events.put
+        sent = 0
+        for index, story in enumerate(stories):
+            if self._cancel.is_set():
+                break
+            put(("status", f"Copying “{story.title}” to the PSP…"))
+            try:
+                send_to_psp(story.path, self._books_dir,
+                            progress=lambda i, n, k=index: put(("progress", (k + i / n) / len(stories))))
+            except OSError as exc:
+                put(("log", f"Could not copy “{story.title}”: {exc.strerror or exc}", "bad"))
+                continue
+            sent += 1
+            put(("log", f"Sent “{story.title}” to the PSP.", "ok"))
+        put(("finished", f"{sent} stor{'y' if sent == 1 else 'ies'} copied to {self._books_dir}"
+             if sent else ""))
+
+    # -- UI thread: apply events -------------------------------------------
+
+    def _drain_events(self) -> None:
+        try:
+            while True:
+                event = self._events.get_nowait()
+                kind = event[0]
+                if kind == "status":
+                    self.set_status(event[1])
+                elif kind == "progress":
+                    self.progress.set(min(1.0, event[1]))
+                elif kind == "job":
+                    _, index, total, label = event
+                    prefix = f"({index + 1}/{total}) " if total > 1 else ""
+                    self.set_status(f"{prefix}{label}")
+                    self.progress.set(index / total)
+                elif kind == "log":
+                    self.log(event[1], event[2])
+                elif kind == "refresh":
+                    self.refresh_library()
+                elif kind == "finished":
+                    self.progress.set(1.0 if event[1] or not self._cancel.is_set() else 0)
+                    self.set_status(event[1])
+                    self.download_button.configure(text="Download")
+                    self._worker = None
+                    self._update_send_state()
+        except queue.Empty:
+            pass
+        self.after(80, self._drain_events)
+
+    def _on_close(self) -> None:
+        self._cancel.set()
+        self.destroy()
+
+
+def _enable(button: ctk.CTkButton, enabled: bool, accent: bool = True) -> None:
+    """Enable or disable a button and make the difference visible."""
+    if accent:
+        button.configure(state="normal" if enabled else "disabled",
+                         fg_color=ACCENT if enabled else DISABLED,
+                         text_color_disabled=DISABLED_TEXT)
+    else:
+        button.configure(state="normal" if enabled else "disabled",
+                         border_color=MUTED if enabled else DISABLED,
+                         text_color_disabled=DISABLED_TEXT)
+
+
+def _shorten(text: str, limit: int) -> str:
+    """Middle-ellipsis for long paths."""
+    if len(text) <= limit:
+        return text
+    keep = (limit - 1) // 2
+    return text[:keep] + "…" + text[-(limit - 1 - keep):]
+
+
+def run(output_dir: Optional[Path] = None) -> int:
+    app = App(output_dir)
+    app.mainloop()
+    return 0
