@@ -32,9 +32,9 @@ jobs:
       - name: Log of the scripted run
         if: always()
         run: |
-          log=psp_reader/build/shots/shots/log.txt
-          test -f "$log" || exit 0
-          echo "::notice title=Scripted run::$(awk '{ gsub(/%/, "%25"); printf "%s%%0A", $0 }' "$log")"
+          out=psp_reader/build/shots/shots
+          test -f "$out/log.txt" || exit 0
+          echo "::notice title=Scripted run::$(awk '{ gsub(/%/, "%25"); printf "%s%%0A", $0 }' "$out/log.txt" "$out/states.txt")"
       - uses: actions/upload-artifact@v4
         with:
           name: screenshots

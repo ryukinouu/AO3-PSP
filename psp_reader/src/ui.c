@@ -243,6 +243,11 @@ bool ui_toast_active(uint32_t now_ms)
     return toast.active;
 }
 
+const char *ui_toast_text(uint32_t now_ms)
+{
+    return ui_toast_active(now_ms) ? toast.text : NULL;
+}
+
 void ui_toast_clear(void)
 {
     toast.active = false;

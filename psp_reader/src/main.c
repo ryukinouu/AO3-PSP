@@ -105,7 +105,8 @@ typedef struct {
     int options_sel;
 
     Script script;
-    FILE *log;
+    FILE *log;              /* scripted runs: shots/log.txt, everything that happened */
+    FILE *states;           /* scripted runs: shots/states.txt, the screen at each shot */
 } App;
 
 static App app;
@@ -210,43 +211,81 @@ static void script_step(Script *sc)
     sc->finished = true;
 }
 
-/* What is on screen, in words: the log of a scripted run can then be checked
- * without looking at the pictures. */
-static void describe_screen(const App *a, char *out, size_t cap)
+static void appendf(char *out, size_t cap, const char *fmt, ...)
 {
-    const char *colours = a->settings.theme == THEME_LIGHT ? "light" : "dark";
+    size_t used = strlen(out);
+    va_list args;
+
+    if (used + 1 >= cap) return;
+    va_start(args, fmt);
+    vsnprintf(out + used, cap - used, fmt, args);
+    va_end(args);
+}
+
+/*
+ * What is on screen, in words, so that a scripted run can be checked without
+ * looking at the pictures.  With `exact`, the reading position is given in
+ * pages, pixels and bytes; without, only as start / middle / end, which does
+ * not depend on where a particular font build happens to break the lines.
+ */
+static void describe_screen(const App *a, bool exact, char *out, size_t cap)
+{
+    const char *toast = ui_toast_text(a->now);
     int page = 0, total = 0;
 
+    out[0] = '\0';
     switch (a->screen) {
     case SCREEN_LIBRARY:
-        snprintf(out, cap, "library, row %d of %d, %s", a->lib_list.sel + 1, a->lib_list.count, colours);
+        appendf(out, cap, "library, row %d of %d", a->lib_list.sel + 1, a->lib_list.count);
         break;
     case SCREEN_CHAPTERS:
-        snprintf(out, cap, "chapter list, row %d of %d, %s", a->ch_list.sel + 1, a->ch_list.count, colours);
+        appendf(out, cap, "chapter list, row %d of %d", a->ch_list.sel + 1, a->ch_list.count);
+        if (a->has_mark)
+            appendf(out, cap, ", bookmark in chapter %d", (int)a->mark.chapter + 1);
+        else
+            appendf(out, cap, ", no bookmark");
         break;
     case SCREEN_READER:
-        reader_pages(&a->reader, &page, &total);
-        snprintf(out, cap, "chapter %d, page %d of %d, y %d, byte %u, %d px, %s%s", a->chapter + 1,
-                 page, total, a->reader.target, (unsigned)reader_offset(&a->reader),
-                 text_sizes[a->settings.text_size], colours, a->options_open ? ", options open" : "");
+        if (a->chapter < 0)
+            appendf(out, cap, "about page");
+        else
+            appendf(out, cap, "chapter %d", a->chapter + 1);
+        if (exact) {
+            reader_pages(&a->reader, &page, &total);
+            appendf(out, cap, ", page %d of %d, y %d, byte %u", page, total, a->reader.target,
+                    (unsigned)reader_offset(&a->reader));
+        } else {
+            appendf(out, cap, ", %s", reader_at_start(&a->reader) ? "start"
+                                      : reader_at_end(&a->reader) ? "end" : "middle");
+        }
+        appendf(out, cap, ", %d px", text_sizes[a->settings.text_size]);
         break;
     default:
-        snprintf(out, cap, "loading");
+        appendf(out, cap, "loading");
         break;
     }
+    appendf(out, cap, ", %s", a->settings.theme == THEME_LIGHT ? "light" : "dark");
+    if (a->options_open) appendf(out, cap, ", options open");
+    if (toast) appendf(out, cap, ", toast \"%s\"", toast);
 }
 
 static void save_shot(App *a, const Canvas *c)
 {
-    char dir[PATH_MAX_LEN], name[64], path[PATH_MAX_LEN], what[160];
+    char dir[PATH_MAX_LEN], name[64], path[PATH_MAX_LEN], what[240];
 
     path_join(dir, sizeof(dir), platform_root(), "shots/");
     snprintf(name, sizeof(name), "%s.bmp", a->script.shot);
     path_join(path, sizeof(path), dir, name);
     if (path[0] && gfx_save_bmp(c, path)) {
-        describe_screen(a, what, sizeof(what));
+        describe_screen(a, true, what, sizeof(what));
         app_log(a, "shot %s: %s (frame %u, heap %ld, glyphs %d)", name, what, (unsigned)a->frame,
                 platform_heap_used(), fonts_cached_glyphs());
+    }
+    /* states.txt is what tests compare: see tests/autotest.expected */
+    if (a->states) {
+        describe_screen(a, false, what, sizeof(what));
+        fprintf(a->states, "%s: %s\n", a->script.shot, what);
+        fflush(a->states);
     }
 }
 
@@ -877,6 +916,8 @@ static void start_script(App *a)
     platform_make_dir(dir);
     path_join(path, sizeof(path), dir, "log.txt");
     a->log = path[0] ? fopen(path, "w") : NULL;
+    path_join(path, sizeof(path), dir, "states.txt");
+    a->states = path[0] ? fopen(path, "w") : NULL;
     app_log(a, "%s %s autotest", APP_NAME, APP_VERSION);
 }
 
@@ -890,6 +931,8 @@ static void finish_script(App *a)
             platform_heap_used(), fonts_cached_glyphs(), fonts_cache_bytes());
     if (a->log) fclose(a->log);
     a->log = NULL;
+    if (a->states) fclose(a->states);
+    a->states = NULL;
     /* tells whoever is watching that every shot has been written */
     path_join(path, sizeof(path), platform_root(), "shots/done.txt");
     fp = path[0] ? fopen(path, "w") : NULL;

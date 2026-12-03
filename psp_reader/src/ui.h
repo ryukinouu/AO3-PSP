@@ -87,6 +87,8 @@ bool list_input(List *l, uint32_t pressed, uint32_t repeat, int visible);
 
 void ui_toast(const char *text, uint32_t now_ms, uint32_t duration_ms);
 bool ui_toast_active(uint32_t now_ms);
+/* The message on screen, or NULL. */
+const char *ui_toast_text(uint32_t now_ms);
 void ui_toast_clear(void);
 void ui_toast_draw(Canvas *c, uint32_t now_ms);
 
