@@ -30,6 +30,10 @@ typedef struct {
     bool free_scroll;       /* the analog stick has moved the page off a line boundary */
     int analog_frac;        /* sub-pixel remainder of analog scrolling, 1/256 px */
     int analog_dir;         /* direction of the last analog movement */
+    int *pages;             /* where each page starts, paging through from the top */
+    int page_count;
+    uint32_t anchor;        /* byte the last relayout was asked to show ... */
+    bool anchored;          /* ... still valid: the page has not been moved since */
 } Reader;
 
 /* Derive margins and line heights from the current reading fonts.  Call

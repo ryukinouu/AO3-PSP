@@ -1,5 +1,6 @@
 #include "reader.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "fonts.h"
@@ -68,11 +69,17 @@ static int first_line_from(const Reader *r, int y)
     return i;
 }
 
-/* The line the page starts with (-1 only if the chapter has no text). */
+/* The line a page at document position `target` starts with (-1 only if the
+ * chapter has no text). */
+static int top_line_at(const Reader *r, int target)
+{
+    int i = text_line(r, first_line_from(r, target), +1);
+    return i >= 0 ? i : text_line(r, r->layout.count - 1, -1);
+}
+
 static int top_line(const Reader *r)
 {
-    int i = text_line(r, first_line_from(r, r->target), +1);
-    return i >= 0 ? i : text_line(r, r->layout.count - 1, -1);
+    return top_line_at(r, r->target);
 }
 
 /* How far down the page a line reaches (document coordinates).  The last
@@ -87,11 +94,81 @@ static int line_bottom(const Reader *r, const Line *ln)
     return bottom;
 }
 
+/* Does a page at `target` show the end of the chapter? */
+static bool at_end_at(const Reader *r, int target)
+{
+    int last = text_line(r, r->layout.count - 1, -1);
+
+    if (last < 0) return true;
+    return line_bottom(r, &r->layout.lines[last]) <= target + TEXT_H;
+}
+
+/* Where the page after the one at `target` starts, or -1 if that one is the
+ * last.  Always further down than `target`. */
+static int page_after(const Reader *r, int target)
+{
+    const Layout *l = &r->layout;
+    int top = top_line_at(r, target), bottom = target + TEXT_H, i;
+
+    if (top < 0 || at_end_at(r, target)) return -1;
+    /* the first line that is not completely on this page starts the next one */
+    i = layout_line_at_y(l, (uint32_t)bottom);
+    if (line_bottom(r, &l->lines[i]) <= bottom) i++;
+    /* a rule that did not fit opens the next page, so it is never skipped */
+    while (i < l->count && l->lines[i].kind == LINE_GAP) i++;
+    if (i < l->count && l->lines[i].kind == LINE_RULE && (int)l->lines[i].y > target)
+        return (int)l->lines[i].y;
+    i = text_line(r, i, +1);
+    if (i >= 0 && (int)l->lines[i].y <= target) i = text_line(r, top + 1, +1);
+    return (i < 0 || (int)l->lines[i].y <= target) ? -1 : (int)l->lines[i].y;
+}
+
+/* Note where each page starts when the chapter is paged through from the
+ * top, so that the footer's "3 / 12" is the number of presses it says. */
+static void index_pages(Reader *r)
+{
+    int cap = 0, y = 0;
+
+    free(r->pages);
+    r->pages = NULL;
+    r->page_count = 0;
+    while (y >= 0) {
+        if (r->page_count == cap) {
+            int bigger = cap ? cap * 2 : 64;
+            int *grown = realloc(r->pages, (size_t)bigger * sizeof(int));
+
+            if (!grown) break;          /* out of memory: the count stops short, nothing else suffers */
+            r->pages = grown;
+            cap = bigger;
+        }
+        r->pages[r->page_count++] = y;
+        y = page_after(r, y);
+    }
+}
+
+/* Index of the last page that starts at or above `target`; -1 without pages. */
+static int page_index(const Reader *r, int target)
+{
+    int lo = 0, hi = r->page_count - 1, best = -1;
+
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (r->pages[mid] <= target) {
+            best = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return best;
+}
+
 static void jump_to(Reader *r, int y)
 {
     r->target = r->scroll = MAX(y, 0);
     r->free_scroll = false;
     r->analog_frac = 0;
+    r->anchored = false;
 }
 
 static void seek_offset(Reader *r, uint32_t offset)
@@ -136,6 +213,7 @@ bool reader_open(Reader *r, const char *path, uint32_t offset, bool at_end)
         return false;
     }
     r->open = true;
+    index_pages(r);
     if (at_end)
         seek_end(r);
     else
@@ -149,6 +227,9 @@ void reader_close(Reader *r)
         layout_free(&r->layout);
         window_close(&r->win);
     }
+    free(r->pages);
+    r->pages = NULL;
+    r->page_count = 0;
     r->open = false;
     jump_to(r, 0);
 }
@@ -158,14 +239,19 @@ bool reader_relayout(Reader *r)
     uint32_t offset;
 
     if (!r->open) return true;
-    offset = reader_offset(r);
+    /* Changing the size several times in a row keeps returning to the same
+     * byte, not to the start of whatever line it landed on last time:
+     * otherwise the page would creep backwards a line per change. */
+    offset = r->anchored ? r->anchor : reader_offset(r);
     layout_free(&r->layout);
     if (!layout_build(&r->layout, &r->cfg, r->path)) {
-        window_close(&r->win);
-        r->open = false;
+        reader_close(r);
         return false;
     }
+    index_pages(r);
     seek_offset(r, offset);
+    r->anchor = offset;
+    r->anchored = true;
     return true;
 }
 
@@ -178,10 +264,7 @@ bool reader_at_start(const Reader *r)
 
 bool reader_at_end(const Reader *r)
 {
-    int last = text_line(r, r->layout.count - 1, -1);
-
-    if (last < 0) return true;
-    return line_bottom(r, &r->layout.lines[last]) <= r->target + TEXT_H;
+    return at_end_at(r, r->target);
 }
 
 uint32_t reader_offset(const Reader *r)
@@ -200,10 +283,17 @@ int reader_permille(const Reader *r)
 
 void reader_pages(const Reader *r, int *page, int *total)
 {
-    int height = (int)r->layout.height;
+    int best = page_index(r, r->target);
 
-    *total = MAX(1, (height + TEXT_H - 1) / TEXT_H);
-    *page = reader_at_end(r) ? *total : MIN(*total, r->target / TEXT_H + 1);
+    *total = MAX(r->page_count, 1);
+    if (best < 0 || reader_at_end(r)) {
+        *page = *total;
+        return;
+    }
+    /* the page that starts at or above the top of the screen, or the next
+     * one if scrolling by lines has brought that closer */
+    if (best + 1 < r->page_count && r->pages[best + 1] - r->target < r->target - r->pages[best]) best++;
+    *page = best + 1;
 }
 
 /* ---- movement ------------------------------------------------------------ */
@@ -231,6 +321,7 @@ bool reader_step(Reader *r, int dir)
         r->target = next < 0 ? 0 : (int)l->lines[next].y;
     }
     r->free_scroll = false;
+    r->anchored = false;
     return true;
 }
 
@@ -241,37 +332,31 @@ bool reader_page(Reader *r, int dir)
 
     if (top < 0) return false;
     if (dir > 0) {
-        int bottom = r->target + TEXT_H;
+        int next = page_after(r, r->target);
 
-        if (reader_at_end(r)) return false;
-        /* the first line that is not completely on this page starts the next one */
-        i = layout_line_at_y(l, (uint32_t)bottom);
-        if (line_bottom(r, &l->lines[i]) <= bottom) i++;
-        /* a rule that did not fit opens the next page, so it is never skipped */
-        while (i < l->count && l->lines[i].kind == LINE_GAP) i++;
-        if (i < l->count && l->lines[i].kind == LINE_RULE && (int)l->lines[i].y > r->target) {
-            r->target = (int)l->lines[i].y;
-            r->free_scroll = false;
-            return true;
-        }
-        i = text_line(r, i, +1);
-        if (i >= 0 && (int)l->lines[i].y <= r->target) i = text_line(r, top + 1, +1);
-        if (i < 0) return false;
-        r->target = (int)l->lines[i].y;
+        if (next < 0) return false;
+        r->target = next;
     } else {
-        /* the earliest line from which everything down to the current top fits a page */
         int want = r->target - TEXT_H;
+        int k = page_index(r, r->target);
 
         if (r->target <= 0) return false;
-        if (want <= 0) {
+        if (k > 0 && r->pages[k] == r->target) {
+            /* on a page boundary: back to where that page was entered from,
+             * so that L undoes R exactly */
+            r->target = r->pages[k - 1];
+        } else if (want <= 0) {
             r->target = 0;
         } else {
+            /* in between (after scrolling by lines): the earliest line from
+             * which everything down to the current top fits a page */
             i = text_line(r, first_line_from(r, want), +1);
             if (i < 0 || (int)l->lines[i].y >= r->target) i = text_line(r, top - 1, -1);
             r->target = i < 0 ? 0 : (int)l->lines[i].y;
         }
     }
     r->free_scroll = false;
+    r->anchored = false;
     return true;
 }
 
@@ -290,6 +375,7 @@ void reader_analog(Reader *r, int speed)
             r->target = i < 0 ? 0 : (int)l->lines[i].y;
             r->free_scroll = false;
             r->analog_frac = 0;
+            r->anchored = false;
         }
         return;
     }
@@ -304,6 +390,7 @@ void reader_analog(Reader *r, int speed)
     r->target = r->scroll = CLAMP(r->target + delta, 0, limit);
     r->free_scroll = true;
     r->analog_dir = delta;
+    r->anchored = false;
 }
 
 bool reader_animate(Reader *r)

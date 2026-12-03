@@ -33,6 +33,12 @@ shot 04_reading_dark
 tap r
 wait 30
 shot 05_next_page
+# L undoes R exactly
+tap l
+wait 30
+shot 05a_back_to_page_one
+tap r
+wait 30
 tap down
 tap down
 tap down
