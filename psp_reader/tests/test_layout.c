@@ -1,0 +1,700 @@
+/*
+ * Unit tests for the markup tokenizer and the streaming layout engine.
+ *
+ * These run on the build machine (make -f desktop.mk test): the engine has
+ * no SDL or PSP dependency, and glyph widths come from a fake font in which
+ * every character is 10 px wide (12 px in bold), so expected positions can
+ * be worked out by hand.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "layout.h"
+#include "markup.h"
+#include "stream.h"
+
+static int checks, failures;
+static char tmp_path[512];
+
+#define CHECK(cond) \
+    do { \
+        checks++; \
+        if (!(cond)) { \
+            failures++; \
+            printf("  FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); \
+        } \
+    } while (0)
+
+#define CHECK_INT(actual, expected) \
+    do { \
+        long a_ = (long)(actual), e_ = (long)(expected); \
+        checks++; \
+        if (a_ != e_) { \
+            failures++; \
+            printf("  FAIL %s:%d  %s = %ld, expected %ld\n", __FILE__, __LINE__, #actual, a_, e_); \
+        } \
+    } while (0)
+
+/* ---- fixture ------------------------------------------------------------- */
+
+static int fake_advance(void *user, int base, uint8_t style, uint32_t cp)
+{
+    (void)user;
+    (void)base;
+    if (cp < 0x20) return 0;
+    return (style & ST_BOLD) ? 12 : 10;
+}
+
+/* A 200 px column starting at x = 10: twenty characters to the line. */
+static LayoutConfig config(void)
+{
+    LayoutConfig cfg;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.page_x = 10;
+    cfg.page_w = 200;
+    cfg.line_h[BASE_BODY] = 20;
+    cfg.line_h[BASE_H1] = 30;
+    cfg.line_h[BASE_H2] = 24;
+    cfg.line_h[BASE_H3] = 20;
+    cfg.para_gap = 8;
+    cfg.quote_step = 14;
+    cfg.indent_step = 18;
+    cfg.box_pad_x = 9;
+    cfg.box_pad_y = 4;
+    cfg.box_gap = 5;
+    cfg.advance = fake_advance;
+    return cfg;
+}
+
+static void write_file(const char *data, size_t len)
+{
+    FILE *fp = fopen(tmp_path, "wb");
+
+    if (!fp || fwrite(data, 1, len, fp) != len) {
+        printf("cannot write %s\n", tmp_path);
+        exit(2);
+    }
+    fclose(fp);
+}
+
+static Layout build(const char *text)
+{
+    LayoutConfig cfg = config();
+    Layout l;
+
+    write_file(text, strlen(text));
+    if (!layout_build(&l, &cfg, tmp_path)) {
+        printf("layout_build failed for %s\n", tmp_path);
+        exit(2);
+    }
+    return l;
+}
+
+/* ---- markup -------------------------------------------------------------- */
+
+static int parse(const char *s, Tag *tag)
+{
+    return markup_parse_tag((const uint8_t *)s, (int)strlen(s), tag);
+}
+
+static void test_markup(void)
+{
+    Tag t;
+    InlineState st = {0, 0, 0};
+
+    printf("markup\n");
+    CHECK_INT(parse("{b}", &t), 3);
+    CHECK(t.id == TAG_BOLD && t.on);
+    CHECK_INT(parse("{/b}", &t), 4);
+    CHECK(t.id == TAG_BOLD && !t.on);
+    CHECK_INT(parse("{sm}tail", &t), 4);
+    CHECK(t.id == TAG_SMALL);
+
+    CHECK_INT(parse("{fg=FF0000}", &t), 11);
+    CHECK(t.id == TAG_FG && t.on && t.color == PIX_HEX(0xFF0000));
+    CHECK_INT(parse("{/fg}", &t), 5);
+    CHECK(t.id == TAG_FG && !t.on);
+    CHECK_INT(parse("{fg}", &t), 0);            /* needs a colour */
+    CHECK_INT(parse("{fg=12345}", &t), 0);      /* five digits */
+    CHECK_INT(parse("{fg=GG0000}", &t), 0);
+    CHECK_INT(parse("{/fg=FF0000}", &t), 0);
+    CHECK_INT(parse("{b=1}", &t), 0);
+
+    CHECK_INT(parse("{h1}", &t), 4);
+    CHECK(t.id == TAG_H1 && markup_is_block_tag(t.id) && !markup_is_inline_tag(t.id));
+    CHECK_INT(parse("{hr}", &t), 4);
+    CHECK(t.id == TAG_HR);
+    CHECK_INT(parse("{quote}", &t), 7);
+    CHECK(t.id == TAG_QUOTE && t.value == 1);
+    CHECK_INT(parse("{quote=2}", &t), 9);
+    CHECK(t.value == 2);
+    CHECK_INT(parse("{indent=3}", &t), 10);
+    CHECK(t.id == TAG_INDENT && t.value == 3);
+    CHECK_INT(parse("{indent}", &t), 0);
+    CHECK_INT(parse("{/h1}", &t), 0);           /* block tags do not close */
+
+    CHECK_INT(parse("{bubble=R:112233:FFFFFF}", &t), 24);
+    CHECK(t.id == TAG_BUBBLE && t.side == 'R');
+    CHECK(t.color == PIX_HEX(0x112233) && t.color2 == PIX_HEX(0xFFFFFF));
+    CHECK_INT(parse("{bubble=X:112233:FFFFFF}", &t), 0);
+    CHECK_INT(parse("{bubble=R:112233}", &t), 0);
+
+    CHECK_INT(parse("{{", &t), 2);
+    CHECK(t.id == TAG_LBRACE);
+    CHECK_INT(parse("{", &t), 0);
+    CHECK_INT(parse("{b", &t), 0);              /* never closed */
+    CHECK_INT(parse("{b }", &t), 0);
+    CHECK_INT(parse("{unknown}", &t), 0);
+    CHECK_INT(parse("{}", &t), 0);
+
+    parse("{b}", &t);
+    markup_apply(&st, &t);
+    parse("{bg=00FF00}", &t);
+    markup_apply(&st, &t);
+    CHECK(st.style == (ST_BOLD | ST_BG) && st.bg == PIX_HEX(0x00FF00));
+    parse("{/b}", &t);
+    markup_apply(&st, &t);
+    CHECK(st.style == ST_BG);
+}
+
+/* ---- layout -------------------------------------------------------------- */
+
+static void test_wrapping(void)
+{
+    Layout l;
+
+    printf("wrapping\n");
+    l = build("aaaa bbbb cccc dddd eeee\n");
+    CHECK_INT(l.count, 2);
+    if (l.count == 2) {
+        CHECK_INT(l.lines[0].off, 0);
+        CHECK_INT(l.lines[0].len, 19);          /* the space at the break is not part of either line */
+        CHECK_INT(l.lines[0].w, 190);
+        CHECK_INT(l.lines[0].x, 10);
+        CHECK_INT(l.lines[0].y, 0);
+        CHECK_INT(l.lines[0].h, 20);
+        CHECK_INT(l.lines[1].off, 20);
+        CHECK_INT(l.lines[1].len, 4);
+        CHECK_INT(l.lines[1].w, 40);
+        CHECK_INT(l.lines[1].y, 20);
+    }
+    CHECK_INT(l.height, 40);
+    layout_free(&l);
+
+    /* exactly full line: the space hangs past the margin */
+    l = build("aaaaaaaaaaaaaaaaaaaa bbbb\n");
+    CHECK_INT(l.count, 2);
+    if (l.count == 2) {
+        CHECK_INT(l.lines[0].len, 20);
+        CHECK_INT(l.lines[0].w, 200);
+        CHECK_INT(l.lines[1].off, 21);
+    }
+    layout_free(&l);
+
+    /* a word longer than the line is split where it runs out of room */
+    l = build("xxxxxxxxxxxxxxxxxxxxxxxxx\n");
+    CHECK_INT(l.count, 2);
+    if (l.count == 2) {
+        CHECK_INT(l.lines[0].len, 20);
+        CHECK_INT(l.lines[1].off, 20);
+        CHECK_INT(l.lines[1].w, 50);
+    }
+    layout_free(&l);
+
+    /* hyphens are break opportunities, and stay on the upper line */
+    l = build("aaaaaaaa-bbbbbbbb-cccccccc\n");
+    CHECK_INT(l.count, 2);
+    if (l.count == 2) {
+        CHECK_INT(l.lines[0].len, 18);
+        CHECK_INT(l.lines[0].w, 180);
+        CHECK_INT(l.lines[1].off, 18);
+        CHECK_INT(l.lines[1].w, 80);
+    }
+    layout_free(&l);
+
+    /* no newline at the end of the file */
+    l = build("end");
+    CHECK_INT(l.count, 1);
+    if (l.count == 1) CHECK_INT(l.lines[0].len, 3);
+    layout_free(&l);
+
+    l = build("");
+    CHECK_INT(l.count, 0);
+    CHECK_INT(l.height, 0);
+    layout_free(&l);
+}
+
+static void test_blocks(void)
+{
+    Layout l;
+
+    printf("blocks\n");
+    /* blank line = new paragraph; single newline = forced break */
+    l = build("one\ntwo\n\nthree\n");
+    CHECK_INT(l.count, 3);
+    if (l.count == 3) {
+        CHECK_INT(l.lines[0].y, 0);
+        CHECK_INT(l.lines[1].y, 20);
+        CHECK_INT(l.lines[1].off, 4);
+        CHECK_INT(l.lines[2].y, 48);            /* 40 + paragraph gap */
+        CHECK_INT(l.lines[2].off, 9);
+    }
+    layout_free(&l);
+
+    /* Windows line endings */
+    l = build("one\r\n\r\ntwo\r\n");
+    CHECK_INT(l.count, 2);
+    if (l.count == 2) {
+        CHECK_INT(l.lines[0].w, 30);
+        CHECK_INT(l.lines[1].w, 30);
+        CHECK_INT(l.lines[1].y, 28);
+    }
+    layout_free(&l);
+
+    /* headings: own line height, centred, extra space after a title */
+    l = build("{h1}{center}Title\n\ntext\n");
+    CHECK_INT(l.count, 2);
+    if (l.count == 2) {
+        CHECK_INT(l.lines[0].base, BASE_H1);
+        CHECK_INT(l.lines[0].h, 30);
+        CHECK_INT(l.lines[0].off, 12);          /* block tags are not part of the line */
+        CHECK_INT(l.lines[0].x, 10 + (200 - 50) / 2);
+        CHECK_INT(l.lines[1].y, 30 + 16);
+    }
+    layout_free(&l);
+
+    l = build("{right}abc\n\n{indent=2}abc\n\n{dim}abc\n");
+    CHECK_INT(l.count, 3);
+    if (l.count == 3) {
+        CHECK_INT(l.lines[0].x, 10 + 200 - 30);
+        CHECK_INT(l.lines[1].x, 10 + 2 * 18);
+        CHECK(l.lines[2].flags & LF_DIM);
+    }
+    layout_free(&l);
+
+    /* rules and gaps are lines of their own */
+    l = build("one\n\n{hr}\n\ntwo\n\n{gap}\n\nthree\n");
+    CHECK_INT(l.count, 5);
+    if (l.count == 5) {
+        CHECK_INT(l.lines[1].kind, LINE_RULE);
+        CHECK_INT(l.lines[1].y, 28);
+        CHECK_INT(l.lines[1].h, 10);
+        CHECK_INT(l.lines[2].kind, LINE_TEXT);
+        CHECK_INT(l.lines[2].y, 46);
+        CHECK_INT(l.lines[3].kind, LINE_GAP);
+        CHECK_INT(l.lines[3].y, 66);
+        CHECK_INT(l.lines[4].y, 89);
+    }
+    CHECK_INT(l.height, 109);
+    layout_free(&l);
+}
+
+static void test_inline(void)
+{
+    Layout l;
+
+    printf("inline formatting\n");
+    /* bold is wider, and still in effect when the paragraph wraps */
+    l = build("{b}aaaa bbbb cccc dddd eeee{/b} ffff\n");
+    CHECK_INT(l.count, 2);
+    if (l.count == 2) {
+        CHECK_INT(l.lines[0].off, 0);
+        CHECK_INT(l.lines[0].len, 17);
+        CHECK_INT(l.lines[0].w, 168);
+        CHECK_INT(l.lines[0].style, 0);
+        CHECK_INT(l.lines[1].off, 18);
+        CHECK_INT(l.lines[1].style, ST_BOLD);
+        CHECK_INT(l.lines[1].w, 158);
+    }
+    layout_free(&l);
+
+    /* colours are carried in the line record too */
+    l = build("{fg=FF0000}aaaaaaaaa aaaaaaaaa aaaaaaaaa\n");
+    CHECK_INT(l.count, 2);
+    if (l.count == 2) {
+        CHECK(l.lines[1].style & ST_FG);
+        CHECK(l.lines[1].fg == PIX_HEX(0xFF0000));
+    }
+    layout_free(&l);
+
+    /* formatting does not leak into the next paragraph */
+    l = build("{i}open\n\nnext\n");
+    CHECK_INT(l.count, 2);
+    if (l.count == 2) CHECK_INT(l.lines[1].style, 0);
+    layout_free(&l);
+
+    /* "{{" is one brace; unknown tags are plain text */
+    l = build("a{{b}\n\n{foo}\n");
+    CHECK_INT(l.count, 2);
+    if (l.count == 2) {
+        CHECK_INT(l.lines[0].w, 40);
+        CHECK_INT(l.lines[0].len, 5);
+        CHECK_INT(l.lines[1].w, 50);
+    }
+    layout_free(&l);
+
+    /* two bytes, one character */
+    l = build("caf\xC3\xA9\n");
+    CHECK_INT(l.count, 1);
+    if (l.count == 1) {
+        CHECK_INT(l.lines[0].w, 40);
+        CHECK_INT(l.lines[0].len, 5);
+    }
+    layout_free(&l);
+}
+
+static void test_boxes(void)
+{
+    Layout l;
+
+    printf("bubbles, boxes and quotes\n");
+    /* a bubble hugs its text and sits on its side of the page */
+    l = build("{bubble=R:112233:FFFFFF}hello there\n");
+    CHECK_INT(l.count, 1);
+    if (l.count == 1) {
+        const Line *ln = &l.lines[0];
+        CHECK(ln->flags == (LF_BOX | LF_BOX_FIRST | LF_BOX_LAST));
+        CHECK_INT(ln->y, 4);
+        CHECK_INT(ln->w, 110);
+        CHECK_INT(ln->box_w, 128);
+        CHECK_INT(ln->box_x, 10 + 200 - 128);
+        CHECK_INT(ln->x, ln->box_x + 9);
+        CHECK(ln->box_bg == PIX_HEX(0x112233) && ln->box_fg == PIX_HEX(0xFFFFFF));
+    }
+    CHECK_INT(l.height, 28);
+    layout_free(&l);
+
+    /* bubbles wrap before they span the page */
+    l = build("{bubble=L:112233:FFFFFF}aaaa bbbb cccc dddd\n");
+    CHECK_INT(l.count, 2);
+    if (l.count == 2) {
+        CHECK_INT(l.lines[0].w, 140);           /* 142 px available */
+        CHECK(l.lines[0].flags & LF_BOX_FIRST);
+        CHECK(!(l.lines[0].flags & LF_BOX_LAST));
+        CHECK(l.lines[1].flags & LF_BOX_LAST);
+        CHECK_INT(l.lines[1].box_x, 10);
+        CHECK_INT(l.lines[1].box_w, 158);
+    }
+    layout_free(&l);
+
+    /* consecutive bubbles sit closer together than paragraphs */
+    l = build("{bubble=L:111111:FFFFFF}hi\n\n{bubble=L:111111:FFFFFF}yo\n");
+    CHECK_INT(l.count, 2);
+    if (l.count == 2) {
+        CHECK_INT(l.lines[1].y, 28 + 5 + 4);
+        CHECK(l.lines[1].flags & LF_BOX_FIRST);
+    }
+    layout_free(&l);
+
+    /* same-coloured full-width boxes merge into one */
+    l = build("{bubble=F:EEEEEE:000000}one\n\n{bubble=F:EEEEEE:000000}two\n\n{bubble=F:CCCCCC:000000}three\n");
+    CHECK_INT(l.count, 3);
+    if (l.count == 3) {
+        CHECK(l.lines[0].flags == (LF_BOX | LF_BOX_FULL | LF_BOX_FIRST));
+        CHECK(l.lines[1].flags == (LF_BOX | LF_BOX_FULL | LF_BOX_LAST));
+        CHECK_INT(l.lines[1].y, 36);
+        CHECK_INT(l.lines[1].pre, 12);          /* the fill runs through the gap */
+        CHECK_INT(l.lines[1].box_w, 200);
+        CHECK(l.lines[2].flags == (LF_BOX | LF_BOX_FULL | LF_BOX_FIRST | LF_BOX_LAST));
+        CHECK_INT(l.lines[2].pre, 0);
+    }
+    layout_free(&l);
+
+    /* quote bars continue from one quoted paragraph to the next */
+    l = build("{quote}aaa\n\n{quote}bbb\n\nccc\n\n{quote=2}ddd\n");
+    CHECK_INT(l.count, 4);
+    if (l.count == 4) {
+        CHECK_INT(l.lines[0].x, 24);
+        CHECK_INT(l.lines[0].quote, 0x01);
+        CHECK_INT(l.lines[1].quote, 0x11);
+        CHECK_INT(l.lines[1].pre, 8);
+        CHECK_INT(l.lines[2].quote, 0);
+        CHECK_INT(l.lines[3].quote, 0x02);      /* nothing above to join */
+        CHECK_INT(l.lines[3].x, 38);
+    }
+    layout_free(&l);
+}
+
+static void test_lookup(void)
+{
+    Layout l;
+
+    printf("lookup\n");
+    l = build("one\n\ntwo\n\nthree\n");
+    CHECK_INT(l.count, 3);
+    if (l.count == 3) {
+        CHECK_INT(layout_line_at_y(&l, 0), 0);
+        CHECK_INT(layout_line_at_y(&l, 27), 0);
+        CHECK_INT(layout_line_at_y(&l, 28), 1);
+        CHECK_INT(layout_line_at_y(&l, 9999), 2);
+        CHECK_INT(layout_line_at_offset(&l, 0), 0);
+        CHECK_INT(layout_line_at_offset(&l, 5), 1);
+        CHECK_INT(layout_line_at_offset(&l, 7), 1);
+        CHECK_INT(layout_line_at_offset(&l, 12), 2);
+    }
+    layout_free(&l);
+}
+
+/*
+ * What a hand-edited or damaged file can contain.  Each of these cases went
+ * wrong at some point.
+ */
+static void test_untidy_input(void)
+{
+    enum { RUN = 70000 };                       /* more than Line.len (16 bits) can say */
+    Layout l;
+    char *big = malloc(RUN + 16);
+
+    printf("untidy input\n");
+    if (!big) exit(2);
+
+    /* a line of nothing but spaces separates blocks, like an empty one */
+    l = build("one\n \n{hr}\n\ntwo\n");
+    CHECK_INT(l.count, 3);
+    if (l.count == 3) {
+        CHECK_INT(l.lines[1].kind, LINE_RULE);
+        CHECK_INT(l.lines[1].y, 28);
+        CHECK_INT(l.lines[2].off, 12);
+        CHECK_INT(l.lines[2].y, 46);
+    }
+    layout_free(&l);
+
+    l = build("{hr}\n \n{h1}Title\n\nbody\n");
+    CHECK_INT(l.count, 3);
+    if (l.count == 3) {
+        CHECK_INT(l.lines[1].base, BASE_H1);
+        CHECK_INT(l.lines[1].len, 5);
+        CHECK_INT(l.lines[2].off, 18);
+    }
+    layout_free(&l);
+
+    l = build("one\n  \n{bubble=L:E5E5EA:000000}hi\n");
+    CHECK_INT(l.count, 2);
+    if (l.count == 2) {
+        CHECK(l.lines[1].flags & LF_BOX);
+        CHECK_INT(l.lines[1].len, 2);
+    }
+    layout_free(&l);
+
+    /* the same in a file with Windows line ends */
+    l = build("one\r\n \r\ntwo\r\n");
+    CHECK_INT(l.count, 2);
+    if (l.count == 2) {
+        CHECK_INT(l.lines[1].off, 8);
+        CHECK_INT(l.lines[1].y, 28);
+    }
+    layout_free(&l);
+
+    /* the CR that follows a space hanging past the margin does not wrap */
+    l = build("aaaaaaaaaaaaaaaaaaaa \r\nbbbb\r\n");
+    CHECK_INT(l.count, 2);
+    if (l.count == 2) {
+        CHECK_INT(l.lines[0].w, 200);
+        CHECK_INT(l.lines[1].off, 23);
+        CHECK_INT(l.lines[1].w, 40);
+    }
+    layout_free(&l);
+
+    /* trailing spaces never count towards a line's width, whatever tags or
+     * further spaces stand between them and the end of the line */
+    l = build("{center}aaaaaaaaaaaaaaaaaaa {i} bbbb\n");
+    CHECK_INT(l.count, 2);
+    if (l.count == 2) {
+        CHECK_INT(l.lines[0].w, 190);
+        CHECK_INT(l.lines[0].x, 15);
+        CHECK_INT(l.lines[1].off, 32);
+        CHECK_INT(l.lines[1].x, 90);
+        CHECK(l.lines[1].style & ST_ITALIC);
+    }
+    layout_free(&l);
+
+    l = build("{right}aaaaaaaaaaaaaaa      bbbbbbbb\n");
+    CHECK_INT(l.count, 2);
+    if (l.count == 2) {
+        CHECK_INT(l.lines[0].w, 150);
+        CHECK_INT(l.lines[0].x, 60);
+        CHECK_INT(l.lines[1].off, 28);
+        CHECK_INT(l.lines[1].x, 130);
+    }
+    layout_free(&l);
+
+    l = build("{i}word {/i}\n");
+    CHECK_INT(l.count, 1);
+    if (l.count == 1) CHECK_INT(l.lines[0].w, 40);
+    layout_free(&l);
+
+    /* a dash may end a line ... */
+    l = build("aaaaaaaaaaaaaa bbbb-cc\n");
+    CHECK_INT(l.count, 2);
+    if (l.count == 2) {
+        CHECK_INT(l.lines[0].len, 20);
+        CHECK_INT(l.lines[1].off, 20);
+    }
+    layout_free(&l);
+
+    /* ... but not if that strands the closing quote of speech that was cut off */
+    l = build("aaaaaaaaaaaaaa bbbb-\" cc\n");
+    CHECK_INT(l.count, 2);
+    if (l.count == 2) {
+        CHECK_INT(l.lines[0].len, 14);
+        CHECK_INT(l.lines[1].off, 15);
+        CHECK_INT(l.lines[1].w, 90);
+    }
+    layout_free(&l);
+
+    l = build("aaaaaaaaaaaaaa bbbb\xE2\x80\x94\xE2\x80\x9D cc\n");     /* em dash, closing double quote */
+    CHECK_INT(l.count, 2);
+    if (l.count == 2) {
+        CHECK_INT(l.lines[0].len, 14);
+        CHECK_INT(l.lines[1].off, 15);
+        CHECK_INT(l.lines[1].len, 13);
+        CHECK_INT(l.lines[1].w, 90);
+    }
+    layout_free(&l);
+
+    /* no line is longer than Line.len can say: an endless run of spaces ... */
+    big[0] = 'a';
+    memset(big + 1, ' ', RUN);
+    memcpy(big + 1 + RUN, "b\n", 3);
+    l = build(big);
+    CHECK_INT(l.count, 2);
+    if (l.count == 2) {
+        CHECK_INT(l.lines[0].w, 10);
+        CHECK(l.lines[0].len <= 4040);
+        CHECK_INT(l.lines[1].off, RUN + 1);
+        CHECK_INT(l.lines[1].len, 1);
+    }
+    layout_free(&l);
+
+    /* ... and an endless run of tags */
+    for (int i = 0; i < RUN / 7; i++) memcpy(big + i * 7, "{b}{/b}", 7);
+    memcpy(big + RUN, "x\n", 3);
+    l = build(big);
+    CHECK_INT(l.count, 1);
+    if (l.count == 1) {
+        CHECK_INT(l.lines[0].w, 10);
+        CHECK(l.lines[0].len <= 4040);
+        CHECK_INT(l.lines[0].off + l.lines[0].len, RUN + 1);
+    }
+    layout_free(&l);
+
+    free(big);
+}
+
+/*
+ * A file many times larger than the stream buffer: every byte of text must
+ * land in exactly one line, whatever buffer boundary it happened to cross.
+ */
+static void test_large_file(void)
+{
+    enum { WORDS = 40000 };
+    char *text = malloc(WORDS * 16 + 64), *seen;
+    size_t len = 0, total = 0;
+    LayoutConfig cfg = config();
+    Layout l;
+    bool ordered = true, fits = true;
+
+    printf("large file\n");
+    if (!text) exit(2);
+    for (int i = 0; i < WORDS; i++) {
+        /* words of 1-9 letters, a multi-byte character now and then,
+         * a paragraph break every 97 words */
+        int n = 1 + (i * 7 + i / 3) % 9;
+        for (int k = 0; k < n; k++) text[len++] = (char)('a' + (i + k) % 26);
+        if (i % 11 == 0) {
+            text[len++] = (char)0xE2;
+            text[len++] = (char)0x80;
+            text[len++] = (char)0x94;
+        }
+        if (i % 97 == 96) {
+            text[len++] = '\n';
+            text[len++] = '\n';
+        } else {
+            text[len++] = ' ';
+        }
+    }
+    write_file(text, len);
+    CHECK(len > 10 * STREAM_BUF_SIZE);
+
+    CHECK(layout_build(&l, &cfg, tmp_path));
+    CHECK(!l.truncated);
+    CHECK(l.count > 1000);
+
+    seen = calloc(1, len + 1);
+    if (!seen) exit(2);
+    for (int i = 0; i < l.count; i++) {
+        const Line *ln = &l.lines[i];
+        if (i > 0 && ln->off < l.lines[i - 1].off + l.lines[i - 1].len) ordered = false;
+        if (i > 0 && ln->y < l.lines[i - 1].y + l.lines[i - 1].h) ordered = false;
+        if (ln->w > cfg.page_w || ln->off + ln->len > len) fits = false;
+        else memset(seen + ln->off, 1, ln->len);
+        total += ln->len;
+    }
+    CHECK(ordered);
+    CHECK(fits);
+    /* everything that is not a space or a newline is on some line, once */
+    {
+        size_t missing = 0, extra = 0, expected = 0;
+        for (size_t i = 0; i < len; i++) {
+            bool blank = text[i] == ' ' || text[i] == '\n';
+            if (!blank) expected++;
+            if (!blank && !seen[i]) missing++;
+            if (blank && seen[i] && text[i] == '\n') extra++;
+        }
+        CHECK_INT(missing, 0);
+        CHECK_INT(extra, 0);
+        CHECK(total >= expected);
+    }
+    free(seen);
+    free(text);
+    layout_free(&l);
+}
+
+/* The random-access window must return the same bytes the file holds. */
+static void test_window(void)
+{
+    enum { SIZE = 200000 };
+    uint8_t *data = malloc(SIZE);
+    Window w;
+    bool same = true;
+
+    printf("window\n");
+    if (!data) exit(2);
+    for (int i = 0; i < SIZE; i++) data[i] = (uint8_t)((i * 31 + i / 251) & 0xFF);
+    write_file((const char *)data, SIZE);
+
+    CHECK(window_open(&w, tmp_path));
+    CHECK_INT(w.file_size, SIZE);
+    for (int i = 0; i < 400 && same; i++) {
+        uint32_t off = (uint32_t)((i * 7919u) % (SIZE - 500));
+        const uint8_t *p = window_get(&w, off, 500);
+        if (!p || memcmp(p, data + off, 500) != 0) same = false;
+    }
+    CHECK(same);
+    CHECK(window_get(&w, SIZE - 10, 10) != NULL);
+    CHECK(window_get(&w, SIZE - 10, 11) == NULL);       /* past the end */
+    CHECK(window_get(&w, 0, WINDOW_SIZE + 1) == NULL);  /* larger than the window */
+    window_close(&w);
+    free(data);
+}
+
+int main(int argc, char **argv)
+{
+    snprintf(tmp_path, sizeof(tmp_path), "%s/layout_test.tmp", argc > 1 ? argv[1] : ".");
+
+    test_markup();
+    test_wrapping();
+    test_blocks();
+    test_inline();
+    test_boxes();
+    test_lookup();
+    test_untidy_input();
+    test_large_file();
+    test_window();
+
+    remove(tmp_path);
+    printf("%d checks, %d failed\n", checks, failures);
+    return failures ? 1 : 0;
+}

@@ -1,0 +1,96 @@
+# Scripted tour of the reader.  Copy this file next to the app (beside
+# EBOOT.PBP on the PSP, or into the folder given to the desktop build) and
+# it drives the app instead of the pad, saving a screenshot at each stop to
+# shots/.  `make -f desktop.mk shots` runs it against tests/sample_story.
+#
+#   tap <button>         press and release
+#   hold <button> <n>    keep down for n frames
+#   wait <n>             idle for n frames
+#   shot <name>          save shots/<name>.bmp
+#   quit
+
+wait 20
+shot 01_library
+
+# open the story: the chapter list
+tap cross
+wait 20
+shot 02_chapters
+
+# "About this story"
+tap down
+tap cross
+wait 30
+shot 03_about
+tap circle
+wait 10
+
+# chapter 1
+tap down
+tap cross
+wait 30
+shot 04_reading_dark
+tap r
+wait 30
+shot 05_next_page
+tap down
+tap down
+tap down
+wait 30
+shot 06_scrolled_three_lines
+
+# light theme, larger text, options panel
+tap triangle
+wait 10
+shot 07_reading_light
+tap square
+wait 30
+shot 08_large_text
+wait 90
+tap select
+wait 10
+shot 09_options
+tap select
+wait 10
+tap square
+tap square
+tap square
+wait 100
+
+# save, then on to chapter 2 (two presses: the first one asks)
+tap start
+wait 10
+shot 10_saved
+wait 100
+tap right
+wait 10
+shot 11_next_chapter_prompt
+tap right
+wait 40
+shot 12_messages_light
+tap triangle
+wait 10
+shot 13_messages_dark
+tap r
+wait 30
+shot 14_messages_page_two
+
+# chapter 3: formatting
+tap right
+tap right
+wait 40
+tap r
+wait 30
+shot 15_formatting
+hold r 120
+wait 30
+shot 16_end_of_chapter
+
+# back out: the bookmark shows in both lists
+tap circle
+wait 20
+shot 17_chapters_with_bookmark
+tap circle
+wait 20
+shot 18_library_with_progress
+quit
