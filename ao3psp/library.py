@@ -1,0 +1,194 @@
+"""The local story library and getting stories onto a PSP.
+
+A "library" is just a folder of story folders (``output/`` by default).  The
+PSP reader looks for the same folders in ``ms0:/PSP/GAME/AO3Reader/books/``,
+so sending a story to the PSP is a copy - with two rules:
+
+* ``save.dat`` (the reading position) belongs to the PSP and is never
+  overwritten or deleted from the PC side;
+* chapter files that no longer exist in the source are removed, so a
+  re-downloaded story does not leave stale chapters behind.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import string
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Optional
+
+from .bundle import read_meta
+
+__all__ = ["Story", "list_stories", "find_memory_sticks", "resolve_books_dir",
+           "send_to_psp", "delete_story", "install_reader", "APP_FOLDER"]
+
+APP_FOLDER = "AO3Reader"
+SAVE_FILE = "save.dat"
+
+
+@dataclass
+class Story:
+    path: Path
+    title: str
+    author: str
+    chapters: int
+    words: int
+    work_id: str = ""
+    status: str = ""
+
+    @property
+    def folder(self) -> str:
+        return self.path.name
+
+
+def _int(value: str) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def load_story(path: Path) -> Optional[Story]:
+    if not (path / "meta.txt").is_file():
+        return None
+    meta = read_meta(path)
+    return Story(
+        path=path,
+        title=meta.get("title") or path.name,
+        author=meta.get("author", ""),
+        chapters=_int(meta.get("chapters", "")) or len(list(path.glob("ch*.txt"))),
+        words=_int(meta.get("words", "")),
+        work_id=meta.get("work_id", ""),
+        status=meta.get("status", ""),
+    )
+
+
+def list_stories(root: Path) -> list[Story]:
+    """All stories under ``root``, newest first."""
+    root = Path(root)
+    if not root.is_dir():
+        return []
+    stories = []
+    for child in root.iterdir():
+        if child.is_dir():
+            story = load_story(child)
+            if story is not None:
+                stories.append(story)
+    stories.sort(key=lambda s: (s.path / "meta.txt").stat().st_mtime, reverse=True)
+    return stories
+
+
+# ---------------------------------------------------------------------------
+# finding the PSP
+# ---------------------------------------------------------------------------
+
+def _volume_roots() -> list[Path]:
+    """Mounted volumes that could be a memory stick."""
+    roots: list[Path] = []
+    if sys.platform == "win32":
+        for letter in string.ascii_uppercase[3:]:          # D: onwards
+            root = Path(f"{letter}:\\")
+            try:
+                if root.exists():
+                    roots.append(root)
+            except OSError:
+                pass
+    else:
+        user = os.environ.get("USER", "")
+        for base in ("/Volumes", f"/media/{user}", f"/run/media/{user}", "/media", "/mnt"):
+            p = Path(base)
+            if p.is_dir():
+                try:
+                    roots += [c for c in p.iterdir() if c.is_dir()]
+                except OSError:
+                    pass
+    return roots
+
+
+def find_memory_sticks() -> list[Path]:
+    """Volumes that look like a PSP memory stick (they have ``PSP/GAME``)."""
+    sticks = []
+    for root in _volume_roots():
+        try:
+            if (root / "PSP" / "GAME").is_dir():
+                sticks.append(root)
+        except OSError:
+            pass
+    return sticks
+
+
+def resolve_books_dir(selected: Path) -> Path:
+    """Turn whatever folder the user pointed at into the reader's books folder.
+
+    Accepts the memory stick root, its ``PSP`` folder, ``PSP/GAME``, the
+    ``AO3Reader`` folder, or the ``books`` folder itself (this also works for
+    PPSSPP's ``memstick`` directory).
+    """
+    selected = Path(selected)
+    name = selected.name.lower()
+    if name == "books" and selected.parent.name.lower() == APP_FOLDER.lower():
+        return selected
+    if name == APP_FOLDER.lower():
+        return selected / "books"
+    if name == "game" and selected.parent.name.lower() == "psp":
+        return selected / APP_FOLDER / "books"
+    if name == "psp":
+        return selected / "GAME" / APP_FOLDER / "books"
+    return selected / "PSP" / "GAME" / APP_FOLDER / "books"
+
+
+# ---------------------------------------------------------------------------
+# copying
+# ---------------------------------------------------------------------------
+
+def send_to_psp(story_dir: Path, books_dir: Path,
+                progress: Optional[Callable[[int, int], None]] = None) -> Path:
+    """Copy one story folder into the reader's books folder."""
+    story_dir = Path(story_dir)
+    dest = Path(books_dir) / story_dir.name
+    dest.mkdir(parents=True, exist_ok=True)
+
+    files = sorted(p for p in story_dir.iterdir() if p.is_file() and p.name != SAVE_FILE)
+    wanted = {p.name for p in files}
+    for old in dest.iterdir():
+        if old.is_file() and old.name not in wanted and old.name != SAVE_FILE:
+            old.unlink()
+    for i, src in enumerate(files, 1):
+        target = dest / src.name
+        # skip files that are already identical (memory sticks are slow)
+        if not (target.is_file() and target.stat().st_size == src.stat().st_size
+                and target.read_bytes() == src.read_bytes()):
+            shutil.copyfile(src, target)
+        if progress:
+            progress(i, len(files))
+    return dest
+
+
+def delete_story(story_dir: Path) -> None:
+    """Remove a story folder (only ever a folder that holds a meta.txt)."""
+    story_dir = Path(story_dir)
+    if (story_dir / "meta.txt").is_file():
+        shutil.rmtree(story_dir)
+
+
+def find_eboot(project_root: Path) -> Optional[Path]:
+    """Locate a built reader (EBOOT.PBP) to offer for installation."""
+    for candidate in (project_root / "dist" / APP_FOLDER / "EBOOT.PBP",
+                      project_root / "psp_reader" / "EBOOT.PBP",
+                      project_root / "EBOOT.PBP"):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def install_reader(eboot: Path, books_dir: Path) -> Path:
+    """Copy the reader app next to the books folder (``.../AO3Reader/EBOOT.PBP``)."""
+    app_dir = Path(books_dir).parent
+    app_dir.mkdir(parents=True, exist_ok=True)
+    Path(books_dir).mkdir(exist_ok=True)
+    target = app_dir / "EBOOT.PBP"
+    shutil.copyfile(eboot, target)
+    return target
