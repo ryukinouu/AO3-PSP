@@ -1,5 +1,7 @@
 # AO3PSP
 
+[![CI](https://github.com/ryukinouu/AO3PSP/actions/workflows/ci.yml/badge.svg)](https://github.com/ryukinouu/AO3PSP/actions/workflows/ci.yml)
+
 Read stories from [Archive of Our Own](https://archiveofourown.org) offline on a
 PlayStation Portable.
 

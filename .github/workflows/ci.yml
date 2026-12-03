@@ -70,6 +70,9 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [downloader, reader-desktop, reader-psp]
     runs-on: ubuntu-latest
+    # one at a time, so that two pushes in a row cannot publish out of order
+    concurrency:
+      group: release-latest
     permissions:
       contents: write
     steps:
