@@ -62,3 +62,31 @@ jobs:
         with:
           name: AO3Reader
           path: dist/AO3Reader/
+
+  # Once everything above has passed on main: replace the "latest" pre-release
+  # with this build, so the reader can be downloaded without building it.
+  release:
+    name: Publish latest build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [downloader, reader-desktop, reader-psp]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: AO3Reader
+          path: AO3Reader
+      - name: Package the Memory Stick folder
+        run: |
+          mkdir -p AO3Reader/books
+          zip -r AO3Reader.zip AO3Reader
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest AO3Reader.zip AO3Reader/EBOOT.PBP \
+            --target "$GITHUB_SHA" --prerelease --title "Latest build" \
+            --notes "Built automatically from commit $GITHUB_SHA after all tests passed. Unzip AO3Reader.zip into PSP/GAME/ on the Memory Stick (or copy EBOOT.PBP into an existing PSP/GAME/AO3Reader/ folder)."
