@@ -1,0 +1,93 @@
+/*
+ * Look and feel shared by every screen: the colour themes, the header and
+ * footer bars, list navigation, progress bars and toasts.
+ */
+#ifndef AO3_UI_H
+#define AO3_UI_H
+
+#include "common.h"
+#include "fonts.h"
+#include "gfx.h"
+
+#define UI_HEADER_H 26
+#define UI_FOOTER_H 18
+
+enum { THEME_DARK = 0, THEME_LIGHT, THEME_COUNT };
+
+typedef struct {
+    pixel_t bg;             /* page */
+    pixel_t text;           /* body text */
+    pixel_t dim;            /* secondary text */
+    pixel_t faint;          /* tracks, disabled things */
+    pixel_t rule;           /* hairlines */
+    pixel_t bar;            /* header / footer / panel background */
+    pixel_t select;         /* highlighted list row */
+    pixel_t accent;
+    pixel_t on_accent;      /* text on top of the accent colour */
+    pixel_t quote;          /* blockquote bar */
+} Theme;
+
+extern Theme theme;
+void ui_set_theme(int id);
+
+/* Symbols drawn for the PSP's buttons (all present in the embedded fonts). */
+#define GLYPH_CROSS     "\xE2\x9C\x95"
+#define GLYPH_CIRCLE    "\xE2\x97\x8B"
+#define GLYPH_TRIANGLE  "\xE2\x96\xB3"
+#define GLYPH_SQUARE    "\xE2\x96\xA1"
+#define GLYPH_UPDOWN    "\xE2\x86\x95"
+#define GLYPH_LEFTRIGHT "\xE2\x86\x94"
+#define GLYPH_MIDDOT    "\xC2\xB7"
+#define GLYPH_BULLET    "\xE2\x97\x8F"
+#define GLYPH_LSAQUO    "\xE2\x80\xB9"
+#define GLYPH_RSAQUO    "\xE2\x80\xBA"
+
+/* ---- text, positioned by baseline so mixed sizes line up ----------------- */
+
+int ui_text(Canvas *c, FontId font, int x, int baseline, const char *s, pixel_t color);
+void ui_text_fit(Canvas *c, FontId font, int x, int baseline, int max_w, const char *s, pixel_t color);
+void ui_text_right(Canvas *c, FontId font, int right, int baseline, const char *s, pixel_t color);
+void ui_text_center(Canvas *c, FontId font, int center, int baseline, const char *s, pixel_t color);
+
+/* 1234567 -> "1,234,567" */
+void ui_format_count(int n, char *out, size_t cap);
+/* "14:02   87%" (clock, battery); the battery part is left out when unknown. */
+void ui_status(char *out, size_t cap);
+
+/* ---- bars ---------------------------------------------------------------- */
+
+typedef struct {
+    const char *button;     /* a GLYPH_* or a word such as "START" */
+    const char *label;
+} Hint;
+
+/* Title bar with the clock and battery on the right. */
+void ui_header(Canvas *c, const char *title, const char *detail);
+/* Button legend along the bottom edge. */
+void ui_footer(Canvas *c, const Hint *hints, int count);
+void ui_progress(Canvas *c, int x, int y, int w, int h, int permille, pixel_t fill);
+/* Thin position marker on the right edge of a list. */
+void ui_scrollbar(Canvas *c, int y, int h, int count, int top, int visible);
+/* A line of text in the middle of an otherwise empty page. */
+void ui_message(Canvas *c, const char *title, const char *line1, const char *line2, const char *line3);
+
+/* ---- lists --------------------------------------------------------------- */
+
+typedef struct {
+    int count;
+    int sel;
+    int top;                /* first visible row */
+} List;
+
+void list_reset(List *l, int count, int sel, int visible);
+/* Up/Down move, L/R page.  Returns true if the selection changed. */
+bool list_input(List *l, uint32_t pressed, uint32_t repeat, int visible);
+
+/* ---- toasts -------------------------------------------------------------- */
+
+void ui_toast(const char *text, uint32_t now_ms, uint32_t duration_ms);
+bool ui_toast_active(uint32_t now_ms);
+void ui_toast_clear(void);
+void ui_toast_draw(Canvas *c, uint32_t now_ms);
+
+#endif

@@ -1,0 +1,970 @@
+/*
+ * AO3 Reader - an offline e-reader for the PlayStation Portable.
+ *
+ * This file is the application: three screens (library, chapter list,
+ * reader), an options panel, and the loop that ties them to the pad.
+ *
+ * The screen is only redrawn when something changed.  A reader spends most
+ * of its life showing a page that does not move; between button presses the
+ * loop just sleeps until the next vertical blank.
+ */
+#ifndef SDL_MAIN_HANDLED
+#define SDL_MAIN_HANDLED
+#endif
+#include <SDL.h>
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "common.h"
+#include "fonts.h"
+#include "gfx.h"
+#include "library.h"
+#include "platform.h"
+#include "reader.h"
+#include "save.h"
+#include "ui.h"
+
+#ifdef __PSP__
+#define PIXEL_FORMAT SDL_PIXELFORMAT_BGR565     /* the PSP's native 5650 */
+#define WINDOW_SCALE 1
+#else
+#define PIXEL_FORMAT SDL_PIXELFORMAT_RGB565
+#define WINDOW_SCALE 2
+#endif
+
+#define LIST_TOP (UI_HEADER_H + 4)
+#define LIB_ROW_H 44
+#define LIB_ROWS  5
+#define CH_ROW_H  22
+#define CH_ROWS   10
+
+#define ELLIPSIS "\xE2\x80\xA6"
+
+/* Keep the screen awake while reading, unless nothing was pressed for this long. */
+#define KEEP_AWAKE_MS (10 * 60 * 1000)
+/* Quiet bookmark saves: once the page has been still this long ... */
+#define AUTOSAVE_STILL_MS 4000
+/* ... and at most this often. */
+#define AUTOSAVE_EVERY_MS 20000
+
+static const int text_sizes[TEXT_SIZE_COUNT] = {14, 16, 18, 20};
+static const char *const text_size_names[TEXT_SIZE_COUNT] = {"Small", "Medium", "Large", "Extra large"};
+
+enum { SCREEN_LOADING, SCREEN_LIBRARY, SCREEN_CHAPTERS, SCREEN_READER };
+
+/* A scripted run: buttons and screenshots from autotest.txt (see below). */
+typedef struct {
+    char *text;
+    char *next;             /* the next line to run */
+    uint32_t held;
+    int hold, release;      /* frames left with the buttons down, then up */
+    char shot[40];          /* screenshot to take this frame */
+    bool active, finished;
+} Script;
+
+typedef struct {
+    SDL_Window *window;
+    SDL_Renderer *renderer;
+    SDL_Texture *texture;
+
+    char books_dir[PATH_MAX_LEN];
+    Settings settings;
+    bool settings_dirty;
+
+    int screen;
+    bool dirty;             /* the screen needs redrawing */
+    bool quit;
+    bool toast_shown;       /* the last frame drawn had a toast on it */
+    uint32_t now;           /* this frame's time, ms */
+    uint32_t frame;
+    uint32_t last_input_ms;
+    int clock_minute;
+
+    Library lib;
+    List lib_list;
+
+    Book book;
+    int story;              /* index of the open story in lib */
+    List ch_list;
+    int ch_special;         /* rows above the chapters: "continue", "about" */
+    Bookmark mark;
+    bool has_mark;
+
+    Reader reader;
+    int chapter;            /* chapter being read, or -1 for the about page */
+    int last_target;
+    uint32_t last_move_ms;
+    uint32_t last_save_ms;
+    int pending_dir;        /* a chapter change waiting for its confirming press */
+    uint32_t pending_until;
+
+    bool options_open;
+    int options_sel;
+
+    Script script;
+    FILE *log;
+} App;
+
+static App app;
+
+static void present(App *a);
+
+/* ---- logging (autotest runs only) ---------------------------------------- */
+
+static void app_log(App *a, const char *fmt, ...)
+{
+    va_list args;
+
+    if (!a->log) return;
+    va_start(args, fmt);
+    vfprintf(a->log, fmt, args);
+    va_end(args);
+    fputc('\n', a->log);
+    fflush(a->log);
+}
+
+/* ---- autotest ------------------------------------------------------------ */
+
+/*
+ * If autotest.txt sits next to the app, it drives the app instead of the
+ * pad, one command per line:
+ *
+ *     tap cross          press and release a button
+ *     hold down 45       keep a button down for 45 frames
+ *     wait 30            do nothing for 30 frames
+ *     shot library       save shots/library.bmp
+ *     quit               leave (also happens at the end of the file)
+ *
+ * Time is simulated (16 ms per frame) so runs are repeatable.  This is how
+ * the screenshots in the README are made, on an emulator and in CI alike.
+ */
+static void script_load(Script *sc, const char *root)
+{
+    char path[PATH_MAX_LEN];
+    FILE *fp;
+
+    memset(sc, 0, sizeof(*sc));
+    path_join(path, sizeof(path), root, "autotest.txt");
+    fp = path[0] ? fopen(path, "rb") : NULL;
+    if (!fp) return;
+    sc->text = malloc(16384);
+    if (sc->text) {
+        size_t n = fread(sc->text, 1, 16383, fp);
+        sc->text[n] = '\0';
+        sc->next = sc->text;
+        sc->active = true;
+    }
+    fclose(fp);
+}
+
+static void script_step(Script *sc)
+{
+    sc->shot[0] = '\0';
+    if (sc->hold > 0) {
+        sc->hold--;
+        return;
+    }
+    sc->held = 0;
+    if (sc->release > 0) {
+        sc->release--;
+        return;
+    }
+
+    while (*sc->next) {
+        char line[96], cmd[16] = "", arg[48] = "";
+        int count = 0;
+        char *eol = strchr(sc->next, '\n');
+        size_t len = eol ? (size_t)(eol - sc->next) : strlen(sc->next);
+        size_t keep = MIN(len, sizeof(line) - 1);
+
+        memcpy(line, sc->next, keep);
+        line[keep] = '\0';
+        sc->next += len + (eol ? 1 : 0);
+
+        if (sscanf(line, "%15s %47s %d", cmd, arg, &count) < 1 || cmd[0] == '#') continue;
+        if (strcmp(cmd, "tap") == 0) {
+            sc->held = input_button_named(arg);
+            sc->hold = 1;
+            sc->release = 2;
+            return;
+        }
+        if (strcmp(cmd, "hold") == 0) {
+            sc->held = input_button_named(arg);
+            sc->hold = MAX(count, 1) - 1;
+            sc->release = 2;
+            return;
+        }
+        if (strcmp(cmd, "wait") == 0) {
+            sc->release = MAX(atoi(arg), 1) - 1;
+            return;
+        }
+        if (strcmp(cmd, "shot") == 0) {
+            str_copy(sc->shot, sizeof(sc->shot), arg);
+            return;
+        }
+        if (strcmp(cmd, "quit") == 0) break;
+    }
+    sc->finished = true;
+}
+
+static void save_shot(App *a, const Canvas *c)
+{
+    char dir[PATH_MAX_LEN], name[64], path[PATH_MAX_LEN];
+
+    path_join(dir, sizeof(dir), platform_root(), "shots/");
+    snprintf(name, sizeof(name), "%s.bmp", a->script.shot);
+    path_join(path, sizeof(path), dir, name);
+    if (path[0] && gfx_save_bmp(c, path))
+        app_log(a, "shot %s (frame %u, heap %ld, glyphs %d)", name, (unsigned)a->frame,
+                platform_heap_used(), fonts_cached_glyphs());
+}
+
+/* ---- settings ------------------------------------------------------------ */
+
+static bool apply_fonts(App *a)
+{
+    bool ok = fonts_set_reading(a->settings.family, text_sizes[a->settings.text_size]);
+
+    reader_configure(&a->reader);
+    if (ok && a->reader.open) ok = reader_relayout(&a->reader);
+    a->last_target = a->reader.target;
+    return ok;
+}
+
+static void set_theme(App *a, int id)
+{
+    a->settings.theme = id;
+    a->settings_dirty = true;
+    ui_set_theme(id);
+    a->dirty = true;
+}
+
+/* Apply a change of text size or font to the open chapter.  Laying it out
+ * again reads the file, which can fail (the Memory Stick was pulled): then
+ * there is no chapter to show any more. */
+static void refresh_fonts(App *a)
+{
+    a->settings_dirty = true;
+    a->dirty = true;
+    if (!apply_fonts(a) && a->screen == SCREEN_READER && !a->reader.open) {
+        a->screen = SCREEN_CHAPTERS;
+        a->options_open = false;
+        ui_toast("This chapter could not be opened", a->now, 2500);
+    }
+}
+
+static void set_text_size(App *a, int size)
+{
+    a->settings.text_size = (size + TEXT_SIZE_COUNT) % TEXT_SIZE_COUNT;
+    refresh_fonts(a);
+}
+
+static void set_family(App *a, int family)
+{
+    a->settings.family = family;
+    refresh_fonts(a);
+}
+
+/* ---- stories and chapters ------------------------------------------------ */
+
+/* Write the reading position to the story's save.dat. */
+static void save_progress(App *a, bool announce)
+{
+    Bookmark m;
+
+    if (a->screen != SCREEN_READER || !a->reader.open) return;
+    if (a->chapter < 0) {
+        if (announce) ui_toast("Bookmarks are kept for chapters", a->now, 1800);
+        a->dirty = true;
+        return;
+    }
+    m.chapter = a->chapter;
+    m.offset = reader_offset(&a->reader);
+    m.chapter_permille = reader_permille(&a->reader);
+    m.story_permille = book_story_permille(&a->book, m.chapter, m.chapter_permille);
+    a->last_save_ms = a->now;
+
+    if (!announce && a->has_mark && a->mark.chapter == m.chapter && a->mark.offset == m.offset)
+        return;                         /* nothing new to write */
+    if (save_write(a->book.dir, &m)) {
+        a->mark = m;
+        a->has_mark = true;
+        if (announce) ui_toast("Progress saved", a->now, 1400);
+    } else if (announce) {
+        ui_toast("Could not save progress", a->now, 2500);
+    }
+    if (announce) a->dirty = true;
+}
+
+static bool open_story(App *a, int index)
+{
+    const Story *st = &a->lib.items[index];
+
+    if (!book_open(&a->book, a->books_dir, st->dir)) {
+        ui_toast("This story could not be opened", a->now, 2500);
+        return false;
+    }
+    a->story = index;
+    a->has_mark = save_read(a->book.dir, &a->mark);
+    if (a->has_mark && a->mark.chapter >= a->book.count) {
+        /* the story was re-downloaded with fewer chapters */
+        a->mark.chapter = a->book.count - 1;
+        a->mark.offset = 0;
+    }
+    a->ch_special = a->book.has_about ? 2 : 1;
+    list_reset(&a->ch_list, a->ch_special + a->book.count, 0, CH_ROWS);
+    if (strcmp(a->settings.last_story, st->dir) != 0) {
+        str_copy(a->settings.last_story, sizeof(a->settings.last_story), st->dir);
+        a->settings_dirty = true;
+    }
+    a->screen = SCREEN_CHAPTERS;
+    return true;
+}
+
+static void close_story(App *a)
+{
+    Story *st = &a->lib.items[a->story];
+
+    st->has_mark = a->has_mark;         /* the library shows fresh progress */
+    st->mark = a->mark;
+    book_close(&a->book);
+    a->screen = SCREEN_LIBRARY;
+}
+
+/* Open chapter `chapter` (-1: the about page) at byte `offset`. */
+static bool open_chapter(App *a, int chapter, uint32_t offset, bool at_end)
+{
+    char path[PATH_MAX_LEN];
+    Uint32 started;
+    bool opened;
+
+    if (chapter < 0)
+        path_join(path, sizeof(path), a->book.dir, "about.txt");
+    else
+        book_chapter_path(&a->book, chapter, path, sizeof(path));
+
+    /* indexing a long chapter takes a moment on real hardware: say so first */
+    ui_toast("Opening" ELLIPSIS, a->now, 60000);
+    present(a);
+    ui_toast_clear();
+
+    started = SDL_GetTicks();
+    opened = path[0] && reader_open(&a->reader, path, offset, at_end);
+    /* that may have taken seconds: messages are timed from now, not from the
+     * start of the frame (a scripted run keeps its own clock) */
+    if (!a->script.active) a->now = SDL_GetTicks();
+    if (!opened) {
+        ui_toast("This chapter could not be opened", a->now, 2500);
+        if (a->screen == SCREEN_READER) a->screen = SCREEN_CHAPTERS;
+        a->dirty = true;
+        return false;
+    }
+    app_log(a, "open %s: %d lines, %u px, %u ms, heap %ld", path, a->reader.layout.count,
+            (unsigned)a->reader.layout.height, (unsigned)(SDL_GetTicks() - started),
+            platform_heap_used());
+
+    a->chapter = chapter;
+    a->screen = SCREEN_READER;
+    a->pending_dir = 0;
+    a->last_target = a->reader.target;
+    a->last_move_ms = a->now;
+    a->last_save_ms = a->now;
+    a->dirty = true;
+    if (a->reader.layout.truncated)
+        ui_toast("Very long chapter: only the first part is shown", a->now, 3000);
+    return true;
+}
+
+static void leave_chapter(App *a)
+{
+    int row = a->chapter < 0 ? 1 : a->ch_special + a->chapter;
+
+    save_progress(a, false);
+    reader_close(&a->reader);
+    a->screen = SCREEN_CHAPTERS;
+    list_reset(&a->ch_list, a->ch_list.count, row, CH_ROWS);
+    a->dirty = true;
+}
+
+/*
+ * Move to the next or previous chapter.  A single stray press must not lose
+ * your page, so the first press only asks; a second one within a couple of
+ * seconds goes.  Returns true if the chapter changed.
+ */
+static bool change_chapter(App *a, int dir, bool land_at_end)
+{
+    int next = a->chapter + dir;
+
+    a->dirty = true;
+    if (a->chapter < 0) return false;   /* the about page is not part of the sequence */
+    if (next < 0 || next >= a->book.count) {
+        ui_toast(dir > 0 ? "You have reached the end of the story" : "This is the first chapter",
+                 a->now, 1800);
+        a->pending_dir = 0;
+        return false;
+    }
+    if (a->pending_dir != dir || (int32_t)(a->pending_until - a->now) <= 0) {
+        a->pending_dir = dir;
+        a->pending_until = a->now + 2500;
+        ui_toast(dir > 0 ? "Press again for the next chapter" : "Press again for the previous chapter",
+                 a->now, 2500);
+        return false;
+    }
+    a->pending_dir = 0;
+    save_progress(a, false);            /* in case the next chapter cannot be opened */
+    if (!open_chapter(a, next, 0, land_at_end)) return false;
+    save_progress(a, false);            /* the bookmark follows you into the new chapter */
+    return true;
+}
+
+/* ---- input --------------------------------------------------------------- */
+
+static void handle_library(App *a, const Input *in)
+{
+    if (list_input(&a->lib_list, in->pressed, in->repeat, LIB_ROWS)) a->dirty = true;
+    if ((in->pressed & BTN_CROSS) && a->lib.count > 0) {
+        open_story(a, a->lib_list.sel);
+        a->dirty = true;
+    }
+}
+
+static void handle_chapters(App *a, const Input *in)
+{
+    if (list_input(&a->ch_list, in->pressed, in->repeat, CH_ROWS)) a->dirty = true;
+    if (in->pressed & BTN_CIRCLE) {
+        close_story(a);
+        a->dirty = true;
+        return;
+    }
+    if (in->pressed & BTN_CROSS) {
+        int row = a->ch_list.sel;
+
+        if (row == 0) {
+            /* continue where the bookmark is, or start at the beginning */
+            if (a->has_mark)
+                open_chapter(a, a->mark.chapter, a->mark.offset, false);
+            else
+                open_chapter(a, 0, 0, false);
+        } else if (row < a->ch_special) {
+            open_chapter(a, -1, 0, false);
+        } else {
+            int chapter = row - a->ch_special;
+            bool marked = a->has_mark && a->mark.chapter == chapter;
+            open_chapter(a, chapter, marked ? a->mark.offset : 0, false);
+        }
+    }
+}
+
+static void handle_reader(App *a, const Input *in)
+{
+    Reader *r = &a->reader;
+    uint32_t fresh = in->pressed;
+    bool moved = false;
+
+    if (fresh & BTN_CIRCLE) {
+        leave_chapter(a);
+        return;
+    }
+    if (fresh & BTN_START) save_progress(a, true);
+    if (fresh & BTN_SQUARE) {
+        set_text_size(a, a->settings.text_size + 1);
+        ui_toast(text_size_names[a->settings.text_size], a->now, 1200);
+    }
+
+    /* at either end of the chapter, the same buttons carry on into the next one */
+    if (in->repeat & BTN_DOWN) {
+        if (reader_step(r, +1)) moved = true;
+        else if ((fresh & BTN_DOWN) && change_chapter(a, +1, false)) return;
+    }
+    if (in->repeat & BTN_UP) {
+        if (reader_step(r, -1)) moved = true;
+        else if ((fresh & BTN_UP) && change_chapter(a, -1, true)) return;
+    }
+    if (in->repeat & (BTN_R | BTN_CROSS)) {
+        if (reader_page(r, +1)) moved = true;
+        else if ((fresh & (BTN_R | BTN_CROSS)) && change_chapter(a, +1, false)) return;
+    }
+    if (in->repeat & BTN_L) {
+        if (reader_page(r, -1)) moved = true;
+        else if ((fresh & BTN_L) && change_chapter(a, -1, true)) return;
+    }
+    if ((fresh & BTN_RIGHT) && change_chapter(a, +1, false)) return;
+    if ((fresh & BTN_LEFT) && change_chapter(a, -1, false)) return;
+
+    reader_analog(r, in->analog_y);
+    if (moved) a->pending_dir = 0;
+}
+
+static void handle_options(App *a, const Input *in)
+{
+    int dir = (in->pressed & (BTN_RIGHT | BTN_CROSS)) ? 1 : (in->pressed & BTN_LEFT) ? -1 : 0;
+
+    if (in->pressed & (BTN_CIRCLE | BTN_SELECT | BTN_START)) {
+        a->options_open = false;
+        a->dirty = true;
+        return;
+    }
+    if (in->repeat & BTN_UP) a->options_sel = (a->options_sel + 2) % 3;
+    if (in->repeat & BTN_DOWN) a->options_sel = (a->options_sel + 1) % 3;
+    if (dir) {
+        switch (a->options_sel) {
+        case 0: set_theme(a, a->settings.theme == THEME_DARK ? THEME_LIGHT : THEME_DARK); break;
+        case 1: set_text_size(a, a->settings.text_size + dir); break;
+        default: set_family(a, a->settings.family == FAMILY_SERIF ? FAMILY_SANS : FAMILY_SERIF); break;
+        }
+    }
+    if (in->repeat) a->dirty = true;
+}
+
+static void handle_input(App *a, const Input *in)
+{
+    if (a->screen == SCREEN_LOADING) return;
+    if (a->options_open) {
+        handle_options(a, in);
+        return;
+    }
+    if (in->pressed & BTN_TRIANGLE)
+        set_theme(a, a->settings.theme == THEME_DARK ? THEME_LIGHT : THEME_DARK);
+    if (in->pressed & BTN_SELECT) {
+        a->options_open = true;
+        a->options_sel = 0;
+        a->dirty = true;
+        return;
+    }
+    switch (a->screen) {
+    case SCREEN_LIBRARY: handle_library(a, in); break;
+    case SCREEN_CHAPTERS: handle_chapters(a, in); break;
+    case SCREEN_READER: handle_reader(a, in); break;
+    default: break;
+    }
+}
+
+/* ---- drawing ------------------------------------------------------------- */
+
+static void draw_library(App *a, Canvas *c)
+{
+    static const Hint hints[] = {
+        {GLYPH_CROSS, "Open"}, {GLYPH_TRIANGLE, "Theme"}, {"SELECT", "Options"}, {"HOME", "Quit"},
+    };
+    char buf[240], count[24];
+
+    if (a->lib.count == 0) {
+        ui_header(c, APP_NAME, NULL);
+        ui_message(c, "No stories yet",
+                   "Use \"Send to PSP\" in the desktop downloader, or copy",
+                   "story folders into PSP/GAME/AO3Reader/books/",
+                   "on the Memory Stick.");
+        ui_footer(c, hints + 1, ARRAY_LEN(hints) - 1);
+        return;
+    }
+
+    snprintf(buf, sizeof(buf), "%d %s", a->lib.count, a->lib.count == 1 ? "story" : "stories");
+    ui_header(c, APP_NAME, buf);
+
+    for (int row = 0; row < LIB_ROWS; row++) {
+        int i = a->lib_list.top + row;
+        int y = LIST_TOP + row * LIB_ROW_H;
+        int right = SCREEN_W - 18;
+        const Story *st;
+        size_t n;
+
+        if (i >= a->lib.count) break;
+        st = &a->lib.items[i];
+        if (i == a->lib_list.sel) {
+            gfx_round_rect(c, 6, y, SCREEN_W - 14, LIB_ROW_H - 2, 6, theme.select, CORNERS_ALL);
+            gfx_fill_rect(c, 6, y + 8, 3, LIB_ROW_H - 18, theme.accent);
+        }
+
+        /* line 1: title, and how far through the story you are */
+        if (st->has_mark) {
+            snprintf(buf, sizeof(buf), "%d%%", st->mark.story_permille / 10);
+            ui_text_right(c, FONT_UI_SMALL, right, y + 17, buf, theme.accent);
+            right -= text_width(FONT_UI_SMALL, buf, -1) + 10;
+        }
+        ui_text_fit(c, FONT_UI_BOLD, 18, y + 17, right - 18, st->title, theme.text);
+
+        /* line 2: author, chapters, words */
+        buf[0] = '\0';
+        if (st->author[0]) snprintf(buf, sizeof(buf), "%s  " GLYPH_MIDDOT "  ", st->author);
+        n = strlen(buf);
+        if (st->has_mark && st->chapters > 0)
+            snprintf(buf + n, sizeof(buf) - n, "Chapter %d of %d", st->mark.chapter + 1, st->chapters);
+        else
+            snprintf(buf + n, sizeof(buf) - n, "%d %s", st->chapters, st->chapters == 1 ? "chapter" : "chapters");
+        if (st->words > 0) {
+            n = strlen(buf);
+            ui_format_count(st->words, count, sizeof(count));
+            snprintf(buf + n, sizeof(buf) - n, "  " GLYPH_MIDDOT "  %s words", count);
+        }
+        ui_text_fit(c, FONT_UI_SMALL, 18, y + 32, SCREEN_W - 36, buf, theme.dim);
+
+        if (st->has_mark)
+            ui_progress(c, 18, y + 37, SCREEN_W - 36, 2, st->mark.story_permille, theme.accent);
+    }
+    ui_scrollbar(c, LIST_TOP, LIB_ROWS * LIB_ROW_H, a->lib.count, a->lib_list.top, LIB_ROWS);
+    ui_footer(c, hints, ARRAY_LEN(hints));
+}
+
+static void draw_chapters(App *a, Canvas *c)
+{
+    static const Hint hints[] = {
+        {GLYPH_CROSS, "Read"}, {GLYPH_CIRCLE, "Library"}, {"L/R", "Page"},
+        {GLYPH_TRIANGLE, "Theme"}, {"SELECT", "Options"},
+    };
+    char buf[240], label[200];
+
+    ui_header(c, a->book.title, a->book.author);
+
+    for (int row = 0; row < CH_ROWS; row++) {
+        int i = a->ch_list.top + row;
+        int y = LIST_TOP + row * CH_ROW_H;
+        int baseline = y + 15;
+        int right = SCREEN_W - 18;
+
+        if (i >= a->ch_list.count) break;
+        if (i == a->ch_list.sel)
+            gfx_round_rect(c, 6, y, SCREEN_W - 14, CH_ROW_H - 1, 5, theme.select, CORNERS_ALL);
+
+        if (i == 0) {
+            int x;
+            if (!a->has_mark) {
+                ui_text(c, FONT_UI_BOLD, 18, baseline, "Start reading", theme.accent);
+                continue;
+            }
+            x = ui_text(c, FONT_UI_BOLD, 18, baseline, "Continue reading", theme.accent);
+            book_chapter_label(&a->book, a->mark.chapter, label, sizeof(label));
+            snprintf(buf, sizeof(buf), "%d%%", a->mark.chapter_permille / 10);
+            ui_text_right(c, FONT_UI_SMALL, right, baseline, buf, theme.dim);
+            right -= text_width(FONT_UI_SMALL, buf, -1) + 10;
+            ui_text_fit(c, FONT_UI_SMALL, x + 12, baseline, right - x - 12, label, theme.dim);
+        } else if (i < a->ch_special) {
+            ui_text(c, FONT_UI, 18, baseline, "About this story", theme.text);
+        } else {
+            int chapter = i - a->ch_special;
+            bool marked = a->has_mark && a->mark.chapter == chapter;
+
+            if (marked) {
+                ui_text(c, FONT_UI_SMALL, 8, baseline, GLYPH_BULLET, theme.accent);
+                snprintf(buf, sizeof(buf), "%d%%", a->mark.chapter_permille / 10);
+            } else if (a->book.chapters[chapter].words > 0) {
+                char count[24];
+                ui_format_count(a->book.chapters[chapter].words, count, sizeof(count));
+                snprintf(buf, sizeof(buf), "%s words", count);
+            } else {
+                buf[0] = '\0';
+            }
+            ui_text_right(c, FONT_UI_SMALL, right, baseline, buf, marked ? theme.accent : theme.dim);
+            right -= text_width(FONT_UI_SMALL, buf, -1) + 12;
+            book_chapter_label(&a->book, chapter, label, sizeof(label));
+            ui_text_fit(c, FONT_UI, 18, baseline, right - 18, label, theme.text);
+        }
+    }
+    ui_scrollbar(c, LIST_TOP, CH_ROWS * CH_ROW_H, a->ch_list.count, a->ch_list.top, CH_ROWS);
+    ui_footer(c, hints, ARRAY_LEN(hints));
+}
+
+static void draw_reader(App *a, Canvas *c)
+{
+    char left[200], right[80], status[32];
+    int top = SCREEN_H - READER_FOOTER_H;
+    int baseline = SCREEN_H - 4;
+    int page, total, x;
+
+    if (a->reader.layout.count == 0)
+        ui_message(c, "This chapter is empty", NULL, NULL, NULL);
+    reader_draw(&a->reader, c);
+
+    /* a quiet status line: where you are, the time, the battery */
+    gfx_fill_rect(c, 0, top, SCREEN_W, READER_FOOTER_H, theme.bg);
+    ui_progress(c, 0, top, SCREEN_W, 1, reader_permille(&a->reader), theme.accent);
+
+    reader_pages(&a->reader, &page, &total);
+    ui_status(status, sizeof(status));
+    snprintf(right, sizeof(right), "%d / %d      %s", page, total, status);
+    x = SCREEN_W - 10 - text_width(FONT_UI_SMALL, right, -1);
+    ui_text(c, FONT_UI_SMALL, x, baseline, right, theme.dim);
+
+    if (a->chapter < 0)
+        str_copy(left, sizeof(left), "About this story");
+    else if (a->book.count == 1)
+        str_copy(left, sizeof(left), a->book.title);
+    else
+        book_chapter_label(&a->book, a->chapter, left, sizeof(left));
+    ui_text_fit(c, FONT_UI_SMALL, 10, baseline, x - 30, left, theme.dim);
+}
+
+static void draw_options(App *a, Canvas *c)
+{
+    static const char *const labels[3] = {"Theme", "Text size", "Font"};
+    const char *values[3];
+    char info[96];
+    int w = 312, h = 172;
+    int x = (SCREEN_W - w) / 2, y = (SCREEN_H - h) / 2;
+    long heap = platform_heap_used();
+
+    values[0] = a->settings.theme == THEME_DARK ? "Dark" : "Light";
+    values[1] = text_size_names[a->settings.text_size];
+    values[2] = a->settings.family == FAMILY_SERIF ? "Serif" : "Sans";
+
+    gfx_blend_rect(c, 0, 0, SCREEN_W, SCREEN_H, PIX_HEX(0x000000), 150);
+    gfx_round_rect(c, x, y, w, h, 10, theme.bar, CORNERS_ALL);
+    ui_text(c, FONT_UI_TITLE, x + 16, y + 25, "Display", theme.text);
+
+    for (int i = 0; i < 3; i++) {
+        int ry = y + 36 + i * 26;
+        bool selected = i == a->options_sel;
+        int mid = x + w - 84;
+
+        if (selected) gfx_round_rect(c, x + 8, ry, w - 16, 24, 6, theme.select, CORNERS_ALL);
+        ui_text(c, FONT_UI, x + 18, ry + 16, labels[i], selected ? theme.text : theme.dim);
+        ui_text_center(c, FONT_UI_BOLD, mid, ry + 16, values[i], theme.text);
+        if (selected) {
+            ui_text_center(c, FONT_UI_BOLD, mid - 62, ry + 16, GLYPH_LSAQUO, theme.accent);
+            ui_text_center(c, FONT_UI_BOLD, mid + 62, ry + 16, GLYPH_RSAQUO, theme.accent);
+        }
+    }
+
+    ui_text(c, FONT_UI_SMALL, x + 18, y + 131,
+            GLYPH_UPDOWN " line     L / R page     " GLYPH_LEFTRIGHT " chapter     " GLYPH_SQUARE " text size",
+            theme.dim);
+    ui_text(c, FONT_UI_SMALL, x + 18, y + 146,
+            GLYPH_TRIANGLE " theme     START save     " GLYPH_CIRCLE " back     SELECT close",
+            theme.dim);
+    if (heap >= 0)
+        snprintf(info, sizeof(info), APP_NAME " " APP_VERSION "  " GLYPH_MIDDOT "  %ld.%ld MB in use",
+                 heap / (1024 * 1024), heap % (1024 * 1024) * 10 / (1024 * 1024));
+    else
+        snprintf(info, sizeof(info), APP_NAME " " APP_VERSION);
+    ui_text(c, FONT_UI_SMALL, x + 18, y + 163, info, theme.faint);
+}
+
+static void draw(App *a, Canvas *c)
+{
+    gfx_clear(c, theme.bg);
+    switch (a->screen) {
+    case SCREEN_LOADING:
+        ui_header(c, APP_NAME, NULL);
+        ui_message(c, "Looking for stories" ELLIPSIS, NULL, NULL, NULL);
+        break;
+    case SCREEN_LIBRARY: draw_library(a, c); break;
+    case SCREEN_CHAPTERS: draw_chapters(a, c); break;
+    case SCREEN_READER: draw_reader(a, c); break;
+    default: break;
+    }
+    if (a->options_open) draw_options(a, c);
+    ui_toast_draw(c, a->now);
+    a->toast_shown = ui_toast_active(a->now);
+}
+
+/* Compose a frame into the screen texture and show it. */
+static void present(App *a)
+{
+    Canvas canvas;
+    void *pixels;
+    int pitch;
+
+    a->dirty = false;
+    if (SDL_LockTexture(a->texture, NULL, &pixels, &pitch) != 0) return;
+    gfx_init(&canvas, pixels, pitch / (int)sizeof(pixel_t), SCREEN_W, SCREEN_H);
+    draw(a, &canvas);
+    if (a->script.shot[0]) save_shot(a, &canvas);
+    SDL_UnlockTexture(a->texture);
+    SDL_RenderCopy(a->renderer, a->texture, NULL, NULL);
+    SDL_RenderPresent(a->renderer);
+}
+
+/* ---- housekeeping between frames ----------------------------------------- */
+
+static void autosave(App *a)
+{
+    const Reader *r = &a->reader;
+
+    if (a->screen != SCREEN_READER || a->chapter < 0 || !r->open) return;
+    if (r->scroll != r->target || r->free_scroll) return;
+    if ((int32_t)(a->now - a->last_move_ms) < AUTOSAVE_STILL_MS) return;
+    if ((int32_t)(a->now - a->last_save_ms) < AUTOSAVE_EVERY_MS) return;
+    save_progress(a, false);
+}
+
+static void tick(App *a)
+{
+    if (a->screen == SCREEN_READER) {
+        if (reader_animate(&a->reader)) a->dirty = true;
+        if (a->reader.target != a->last_target) {
+            a->last_target = a->reader.target;
+            a->last_move_ms = a->now;
+            a->dirty = true;
+        }
+        autosave(a);
+        if (a->frame % 60 == 0 && (int32_t)(a->now - a->last_input_ms) < KEEP_AWAKE_MS)
+            platform_keep_awake();
+    }
+    if (a->toast_shown && !ui_toast_active(a->now)) a->dirty = true;
+
+    if (a->frame % 60 == 0) {
+        int hour, minute;
+        platform_clock(&hour, &minute);
+        if (minute != a->clock_minute) {
+            a->clock_minute = minute;
+            a->dirty = true;
+        }
+    }
+    /* settings are written a moment after the last change, not on every press */
+    if (a->settings_dirty && (int32_t)(a->now - a->last_input_ms) > 1500) {
+        settings_save(&a->settings, platform_root());
+        a->settings_dirty = false;
+    }
+}
+
+/* ---- start-up and shutdown ----------------------------------------------- */
+
+static void start_video(App *a)
+{
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) platform_fatal(SDL_GetError());
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
+
+    a->window = SDL_CreateWindow(APP_NAME, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                                 SCREEN_W * WINDOW_SCALE, SCREEN_H * WINDOW_SCALE, 0);
+    if (!a->window) platform_fatal(SDL_GetError());
+    a->renderer = SDL_CreateRenderer(a->window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (!a->renderer) a->renderer = SDL_CreateRenderer(a->window, -1, 0);
+    if (!a->renderer) platform_fatal(SDL_GetError());
+    if (WINDOW_SCALE != 1) SDL_RenderSetLogicalSize(a->renderer, SCREEN_W, SCREEN_H);
+
+    a->texture = SDL_CreateTexture(a->renderer, PIXEL_FORMAT, SDL_TEXTUREACCESS_STREAMING,
+                                   SCREEN_W, SCREEN_H);
+    if (!a->texture) platform_fatal(SDL_GetError());
+}
+
+static void start_script(App *a)
+{
+    char dir[PATH_MAX_LEN], path[PATH_MAX_LEN];
+
+    script_load(&a->script, platform_root());
+    if (!a->script.active) return;
+    path_join(dir, sizeof(dir), platform_root(), "shots/");
+    platform_make_dir(dir);
+    path_join(path, sizeof(path), dir, "log.txt");
+    a->log = path[0] ? fopen(path, "w") : NULL;
+    app_log(a, "%s %s autotest", APP_NAME, APP_VERSION);
+}
+
+static void finish_script(App *a)
+{
+    char path[PATH_MAX_LEN];
+    FILE *fp;
+
+    if (!a->script.active) return;
+    app_log(a, "done after %u frames, heap %ld, glyph cache %d glyphs / %d bytes", (unsigned)a->frame,
+            platform_heap_used(), fonts_cached_glyphs(), fonts_cache_bytes());
+    if (a->log) fclose(a->log);
+    a->log = NULL;
+    /* tells whoever is watching that every shot has been written */
+    path_join(path, sizeof(path), platform_root(), "shots/done.txt");
+    fp = path[0] ? fopen(path, "w") : NULL;
+    if (fp) {
+        fputs("done\n", fp);
+        fclose(fp);
+    }
+    free(a->script.text);
+}
+
+static void load_library(App *a)
+{
+    int selected = 0;
+
+    path_join(a->books_dir, sizeof(a->books_dir), platform_root(), "books/");
+    platform_make_dir(a->books_dir);    /* so a new user can see where stories go */
+    library_scan(&a->lib, a->books_dir);
+    for (int i = 0; i < a->lib.count; i++) {
+        if (strcmp(a->lib.items[i].dir, a->settings.last_story) == 0) selected = i;
+    }
+    list_reset(&a->lib_list, a->lib.count, selected, LIB_ROWS);
+    app_log(a, "library: %d stories in %s", a->lib.count, a->books_dir);
+}
+
+int main(int argc, char **argv)
+{
+    App *a = &app;
+    Input input;
+
+    platform_init(argc, argv);
+    SDL_SetMainReady();
+    start_video(a);
+    if (!fonts_init()) platform_fatal("Could not load the built-in fonts.");
+
+    settings_load(&a->settings, platform_root());
+    ui_set_theme(a->settings.theme);
+    if (!apply_fonts(a)) platform_fatal("Could not load the reading fonts.");
+    a->clock_minute = -1;
+    start_script(a);
+
+    a->screen = SCREEN_LOADING;
+    present(a);
+    load_library(a);
+    a->screen = SCREEN_LIBRARY;
+    a->dirty = true;
+
+    input_init(&input);
+    while (!a->quit) {
+        SDL_Event event;
+        uint32_t held = 0;
+        int analog = 0;
+        Uint32 frame_start = SDL_GetTicks();
+        bool presented = false;
+        int screen_before, chapter_before;
+
+        a->now = a->script.active ? a->frame * 16u : frame_start;
+        while (SDL_PollEvent(&event)) {
+            if (event.type == SDL_QUIT) a->quit = true;
+        }
+        if (platform_quit_requested()) a->quit = true;
+        if (platform_resumed()) a->dirty = true;
+
+        if (a->script.active) {
+            script_step(&a->script);
+            held = a->script.held;
+            if (a->script.shot[0]) a->dirty = true;
+            if (a->script.finished) a->quit = true;
+        } else {
+            platform_read_pad(&held, &analog);
+        }
+        input_update(&input, held, analog, a->now);
+        if (input.held || input.analog_y) a->last_input_ms = a->now;
+
+        screen_before = a->screen;
+        chapter_before = a->chapter;
+        handle_input(a, &input);
+        /* a button still down when the screen changes belongs to the old
+         * screen: it must not auto-repeat in the new one (holding X on
+         * "Continue reading" would page on from the bookmark) */
+        if (a->screen != screen_before || a->chapter != chapter_before) input.armed = 0;
+        tick(a);
+
+        if (a->dirty) {
+            present(a);
+            presented = true;
+        }
+        if (!a->script.active) platform_end_frame(presented, frame_start);
+        a->frame++;
+    }
+
+    /* leaving: remember the page, then give everything back */
+    save_progress(a, false);
+    if (a->settings_dirty) settings_save(&a->settings, platform_root());
+    finish_script(a);
+
+    reader_close(&a->reader);
+    if (a->screen == SCREEN_CHAPTERS || a->screen == SCREEN_READER) book_close(&a->book);
+    library_free(&a->lib);
+    fonts_shutdown();
+    SDL_DestroyTexture(a->texture);
+    SDL_DestroyRenderer(a->renderer);
+    SDL_DestroyWindow(a->window);
+    SDL_Quit();
+    platform_exit();
+    return 0;
+}

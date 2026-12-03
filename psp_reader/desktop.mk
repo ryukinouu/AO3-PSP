@@ -1,0 +1,62 @@
+# AO3 Reader - desktop build, for development and tests.
+#
+# Needs a C compiler, SDL2 and SDL2_ttf (Debian/Ubuntu: libsdl2-dev
+# libsdl2-ttf-dev; MSYS2: mingw-w64-ucrt-x86_64-SDL2 and -SDL2_ttf).
+#
+#   make -f desktop.mk            build/desktop/ao3reader
+#   make -f desktop.mk test       unit tests of the layout engine (no SDL needed)
+#   make -f desktop.mk shots      scripted run that saves screenshots (headless)
+#
+#   build/desktop/ao3reader DIR   run with DIR/books/ as the library
+#
+# Keys: arrows = D-pad, Z = Cross, X = Circle, T = Triangle, S = Square,
+#       A / D = L / R, Space = Start, Tab = Select, [ ] = analog stick.
+
+PKG_CONFIG ?= pkg-config
+BUILD      := build/desktop
+
+MODULES := main platform gfx fonts markup stream layout library save ui reader util
+OBJS    := $(MODULES:%=$(BUILD)/%.o) $(BUILD)/assets.o
+HEADERS := $(wildcard src/*.h)
+
+WARN    := -std=gnu11 -Wall -Wextra
+CFLAGS  ?= -O2 -g
+SDL_CFLAGS := $(shell $(PKG_CONFIG) --cflags sdl2 SDL2_ttf)
+SDL_LIBS   := $(shell $(PKG_CONFIG) --libs sdl2 SDL2_ttf)
+
+# Sources the layout tests need: the engine itself has no SDL dependency.
+CORE := src/layout.c src/markup.c src/stream.c src/util.c
+
+.PHONY: all test shots clean
+all: $(BUILD)/ao3reader
+
+$(BUILD)/ao3reader: $(OBJS)
+	$(CC) $(LDFLAGS) -o $@ $^ $(SDL_LIBS) -lm
+
+$(BUILD)/%.o: src/%.c $(HEADERS) | $(BUILD)
+	$(CC) $(WARN) $(CFLAGS) -DSDL_MAIN_HANDLED $(SDL_CFLAGS) -c -o $@ $<
+
+$(BUILD)/assets.o: src/assets.S $(wildcard assets/fonts/*.ttf) | $(BUILD)
+	$(CC) -c -o $@ $<
+
+$(BUILD)/test_layout: tests/test_layout.c $(CORE) $(HEADERS) | $(BUILD)
+	$(CC) $(WARN) -g -Isrc -o $@ tests/test_layout.c $(CORE)
+
+test: $(BUILD)/test_layout
+	$(BUILD)/test_layout $(BUILD)
+
+# Runs tests/autotest.txt against the sample story with no window
+# (SDL's dummy video driver) and leaves BMP screenshots in build/shots/shots/.
+shots: $(BUILD)/ao3reader
+	rm -rf build/shots
+	mkdir -p build/shots/books
+	cp -r tests/sample_story build/shots/books/Sample_Story
+	cp tests/autotest.txt build/shots/autotest.txt
+	SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software $(BUILD)/ao3reader build/shots
+	test -f build/shots/shots/done.txt
+
+$(BUILD):
+	mkdir -p $@
+
+clean:
+	rm -rf build

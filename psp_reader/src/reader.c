@@ -1,0 +1,456 @@
+#include "reader.h"
+
+#include <string.h>
+
+#include "fonts.h"
+#include "markup.h"
+#include "ui.h"
+#include "utf8.h"
+
+#define TEXT_TOP    READER_TEXT_TOP
+#define TEXT_H      READER_TEXT_H
+#define VIEW_BOTTOM (SCREEN_H - READER_FOOTER_H)
+
+/* ---- configuration ------------------------------------------------------- */
+
+static int advance_cb(void *user, int base, uint8_t style, uint32_t cp)
+{
+    (void)user;
+    return font_advance(font_for(base, style), cp);
+}
+
+/* 1.25 x the font size: 16 px text on a 20 px line. */
+static int line_height_for(FontId font)
+{
+    return (font_size(font) * 5 + 2) / 4;
+}
+
+void reader_configure(Reader *r)
+{
+    LayoutConfig *cfg = &r->cfg;
+    int body = line_height_for(FONT_BODY);
+
+    cfg->page_x = 14;
+    cfg->page_w = SCREEN_W - 2 * 14;
+    cfg->line_h[BASE_BODY] = body;
+    cfg->line_h[BASE_H1] = line_height_for(FONT_H1);
+    cfg->line_h[BASE_H2] = line_height_for(FONT_H2);
+    cfg->line_h[BASE_H3] = body;
+    cfg->para_gap = body * 2 / 5;
+    cfg->quote_step = 14;
+    cfg->indent_step = 18;
+    cfg->box_pad_x = 9;
+    cfg->box_pad_y = 4;
+    cfg->box_gap = 5;
+    cfg->advance = advance_cb;
+    cfg->user = NULL;
+}
+
+/* ---- finding lines ------------------------------------------------------- */
+
+/* The nearest line of text at index i or beyond it in direction dir; -1 if none. */
+static int text_line(const Reader *r, int i, int dir)
+{
+    for (; i >= 0 && i < r->layout.count; i += dir) {
+        if (r->layout.lines[i].kind == LINE_TEXT) return i;
+    }
+    return -1;
+}
+
+/* Index of the first line whose top is at or below document position y. */
+static int first_line_from(const Reader *r, int y)
+{
+    int i;
+
+    if (y <= 0 || r->layout.count == 0) return 0;
+    i = layout_line_at_y(&r->layout, (uint32_t)y);
+    if ((int)r->layout.lines[i].y < y) i++;
+    return i;
+}
+
+/* The line the page starts with (-1 only if the chapter has no text). */
+static int top_line(const Reader *r)
+{
+    int i = text_line(r, first_line_from(r, r->target), +1);
+    return i >= 0 ? i : text_line(r, r->layout.count - 1, -1);
+}
+
+/* How far down the page a line reaches (document coordinates).  The last
+ * line of a box brings the box's bottom padding with it, less the slack
+ * that is kept free below the text anyway. */
+static int line_bottom(const Reader *r, const Line *ln)
+{
+    int bottom = (int)ln->y + ln->h;
+
+    if ((ln->flags & LF_BOX_LAST) && r->cfg.box_pad_y > READER_TEXT_SLACK)
+        bottom += r->cfg.box_pad_y - READER_TEXT_SLACK;
+    return bottom;
+}
+
+static void jump_to(Reader *r, int y)
+{
+    r->target = r->scroll = MAX(y, 0);
+    r->free_scroll = false;
+    r->analog_frac = 0;
+}
+
+static void seek_offset(Reader *r, uint32_t offset)
+{
+    const Layout *l = &r->layout;
+    int y = 0;
+
+    if (offset > 0 && l->count > 0) {
+        int i = text_line(r, layout_line_at_offset(l, offset), +1);
+        if (i < 0) i = text_line(r, l->count - 1, -1);
+        if (i >= 0) y = (int)l->lines[i].y;
+    }
+    jump_to(r, y);
+}
+
+/* Put the end of the chapter at the bottom of the page. */
+static void seek_end(Reader *r)
+{
+    const Layout *l = &r->layout;
+    int last = text_line(r, l->count - 1, -1);
+    int y = 0;
+
+    if (last >= 0) {
+        int want = line_bottom(r, &l->lines[last]) - TEXT_H;
+        if (want > 0) {
+            int i = text_line(r, first_line_from(r, want), +1);
+            if (i >= 0) y = (int)l->lines[i].y;
+        }
+    }
+    jump_to(r, y);
+}
+
+/* ---- open / close -------------------------------------------------------- */
+
+bool reader_open(Reader *r, const char *path, uint32_t offset, bool at_end)
+{
+    reader_close(r);
+    str_copy(r->path, sizeof(r->path), path);
+    if (!layout_build(&r->layout, &r->cfg, path)) return false;
+    if (!window_open(&r->win, path)) {
+        layout_free(&r->layout);
+        return false;
+    }
+    r->open = true;
+    if (at_end)
+        seek_end(r);
+    else
+        seek_offset(r, offset);
+    return true;
+}
+
+void reader_close(Reader *r)
+{
+    if (r->open) {
+        layout_free(&r->layout);
+        window_close(&r->win);
+    }
+    r->open = false;
+    jump_to(r, 0);
+}
+
+bool reader_relayout(Reader *r)
+{
+    uint32_t offset;
+
+    if (!r->open) return true;
+    offset = reader_offset(r);
+    layout_free(&r->layout);
+    if (!layout_build(&r->layout, &r->cfg, r->path)) {
+        window_close(&r->win);
+        r->open = false;
+        return false;
+    }
+    seek_offset(r, offset);
+    return true;
+}
+
+/* ---- position ------------------------------------------------------------ */
+
+bool reader_at_start(const Reader *r)
+{
+    return r->target <= 0;
+}
+
+bool reader_at_end(const Reader *r)
+{
+    int last = text_line(r, r->layout.count - 1, -1);
+
+    if (last < 0) return true;
+    return line_bottom(r, &r->layout.lines[last]) <= r->target + TEXT_H;
+}
+
+uint32_t reader_offset(const Reader *r)
+{
+    int i = top_line(r);
+    return (i < 0 || r->target <= 0) ? 0 : r->layout.lines[i].off;
+}
+
+int reader_permille(const Reader *r)
+{
+    long long height = r->layout.height;
+
+    if (height <= 0 || reader_at_end(r)) return 1000;
+    return (int)CLAMP((long long)(r->target + TEXT_H) * 1000 / height, 0, 999);
+}
+
+void reader_pages(const Reader *r, int *page, int *total)
+{
+    int height = (int)r->layout.height;
+
+    *total = MAX(1, (height + TEXT_H - 1) / TEXT_H);
+    *page = reader_at_end(r) ? *total : MIN(*total, r->target / TEXT_H + 1);
+}
+
+/* ---- movement ------------------------------------------------------------ */
+
+bool reader_step(Reader *r, int dir)
+{
+    const Layout *l = &r->layout;
+    int top = top_line(r), next;
+
+    if (top < 0) return false;
+    if (dir > 0) {
+        if (reader_at_end(r)) return false;
+        /* off a line boundary (after analog scrolling): settle on the line below
+         * first.  Not at the very top, where the first line may simply sit a
+         * little lower (below a box's padding, or a rule). */
+        if ((int)l->lines[top].y > r->target && r->target > 0)
+            next = top;
+        else
+            next = text_line(r, top + 1, +1);
+        if (next < 0) return false;
+        r->target = (int)l->lines[next].y;
+    } else {
+        if (r->target <= 0) return false;
+        next = text_line(r, top - 1, -1);
+        r->target = next < 0 ? 0 : (int)l->lines[next].y;
+    }
+    r->free_scroll = false;
+    return true;
+}
+
+bool reader_page(Reader *r, int dir)
+{
+    const Layout *l = &r->layout;
+    int top = top_line(r), i;
+
+    if (top < 0) return false;
+    if (dir > 0) {
+        int bottom = r->target + TEXT_H;
+
+        if (reader_at_end(r)) return false;
+        /* the first line that is not completely on this page starts the next one */
+        i = layout_line_at_y(l, (uint32_t)bottom);
+        if (line_bottom(r, &l->lines[i]) <= bottom) i++;
+        /* a rule that did not fit opens the next page, so it is never skipped */
+        while (i < l->count && l->lines[i].kind == LINE_GAP) i++;
+        if (i < l->count && l->lines[i].kind == LINE_RULE && (int)l->lines[i].y > r->target) {
+            r->target = (int)l->lines[i].y;
+            r->free_scroll = false;
+            return true;
+        }
+        i = text_line(r, i, +1);
+        if (i >= 0 && (int)l->lines[i].y <= r->target) i = text_line(r, top + 1, +1);
+        if (i < 0) return false;
+        r->target = (int)l->lines[i].y;
+    } else {
+        /* the earliest line from which everything down to the current top fits a page */
+        int want = r->target - TEXT_H;
+
+        if (r->target <= 0) return false;
+        if (want <= 0) {
+            r->target = 0;
+        } else {
+            i = text_line(r, first_line_from(r, want), +1);
+            if (i < 0 || (int)l->lines[i].y >= r->target) i = text_line(r, top - 1, -1);
+            r->target = i < 0 ? 0 : (int)l->lines[i].y;
+        }
+    }
+    r->free_scroll = false;
+    return true;
+}
+
+void reader_analog(Reader *r, int speed)
+{
+    const Layout *l = &r->layout;
+    int delta, limit;
+
+    if (!r->open || l->count == 0) return;
+    if (speed == 0) {
+        /* stick released: come to rest on a line, in the direction of travel */
+        if (r->free_scroll) {
+            int i = r->analog_dir >= 0
+                ? top_line(r)
+                : text_line(r, layout_line_at_y(l, (uint32_t)MAX(r->target, 0)), -1);
+            r->target = i < 0 ? 0 : (int)l->lines[i].y;
+            r->free_scroll = false;
+            r->analog_frac = 0;
+        }
+        return;
+    }
+
+    /* quadratic response: a slight tilt creeps at reading pace, a full one flies */
+    r->analog_frac += speed * (speed < 0 ? -speed : speed) / 4;
+    delta = r->analog_frac / 256;
+    r->analog_frac -= delta * 256;
+    if (delta == 0) return;
+
+    limit = MAX(MAX((int)l->height - TEXT_H, r->target), 0);
+    r->target = r->scroll = CLAMP(r->target + delta, 0, limit);
+    r->free_scroll = true;
+    r->analog_dir = delta;
+}
+
+bool reader_animate(Reader *r)
+{
+    int distance = r->target - r->scroll, step;
+
+    if (distance == 0) return false;
+    /* cover two fifths of what is left each frame: quick start, soft landing */
+    step = distance * 2 / 5;
+    if (step > -2 && step < 2) step = CLAMP(distance, -2, 2);
+    r->scroll += step;
+    return true;
+}
+
+/* ---- drawing ------------------------------------------------------------- */
+
+/* Near-black or near-white, whichever reads on `bg`. */
+static pixel_t contrast_for(pixel_t bg)
+{
+    return gfx_luma(bg) >= 128 ? PIX_HEX(0x1E1B17) : PIX_HEX(0xECE8E0);
+}
+
+/* Colour to draw text in, given the formatting in effect.  Authors pick
+ * colours for a white page; make sure they still read on ours. */
+static pixel_t ink(const InlineState *st, pixel_t base_fg, pixel_t back)
+{
+    pixel_t bg = (st->style & ST_BG) ? st->bg : back;
+    pixel_t fg = (st->style & ST_FG) ? st->fg : base_fg;
+
+    /* identical on purpose: text that was blacked out stays blacked out */
+    if ((st->style & (ST_FG | ST_BG)) == (ST_FG | ST_BG) && st->fg == st->bg) return fg;
+    return gfx_readable(fg, bg, contrast_for(bg));
+}
+
+/* Box fills and quote bars behind a line. */
+static void draw_decor(const Reader *r, Canvas *c, const Line *ln, int sy)
+{
+    const LayoutConfig *cfg = &r->cfg;
+    int depth = ln->quote & 0x0F, joined = ln->quote >> 4;
+
+    if (ln->flags & LF_BOX) {
+        int top = sy - ((ln->flags & LF_BOX_FIRST) ? cfg->box_pad_y : ln->pre);
+        int bottom = sy + ln->h + ((ln->flags & LF_BOX_LAST) ? cfg->box_pad_y : 0);
+        int corners = ((ln->flags & LF_BOX_FIRST) ? CORNERS_TOP : 0)
+                    | ((ln->flags & LF_BOX_LAST) ? CORNERS_BOTTOM : 0);
+        int radius = (ln->flags & LF_BOX_FULL) ? 5 : 9;
+
+        gfx_round_rect(c, ln->box_x, top, ln->box_w, bottom - top, radius, ln->box_bg, corners);
+    }
+    for (int q = 0; q < depth; q++) {
+        int top = sy - (q < joined ? ln->pre : 0);
+        gfx_fill_rect(c, cfg->page_x + q * cfg->quote_step + 2, top, 3, sy + ln->h - top, theme.quote);
+    }
+}
+
+static void draw_text_line(Reader *r, Canvas *c, const Line *ln, int sy)
+{
+    const uint8_t *p, *end;
+    InlineState st;
+    FontId base_font = font_for(ln->base, 0), font;
+    pixel_t base_fg, back, color;
+    int baseline, x = ln->x;
+
+    if (ln->len == 0) return;
+    p = window_get(&r->win, ln->off, ln->len);
+    if (!p) return;
+    end = p + ln->len;
+
+    st.style = ln->style;
+    st.fg = ln->fg;
+    st.bg = ln->bg;
+    if (ln->flags & LF_BOX) {
+        back = ln->box_bg;
+        base_fg = gfx_readable(ln->box_fg, back, contrast_for(back));
+    } else {
+        back = theme.bg;
+        base_fg = (ln->flags & LF_DIM) ? theme.dim : theme.text;
+    }
+    /* centre the font's own line box in the line; every font on the line
+     * then shares this baseline */
+    baseline = sy + (ln->h - font_ascent(base_font) - font_descent(base_font)) / 2
+             + font_ascent(base_font);
+    font = font_for(ln->base, st.style);
+    color = ink(&st, base_fg, back);
+
+    while (p < end) {
+        uint32_t cp;
+        Glyph g;
+
+        if (*p == '{') {
+            Tag tag;
+            int n = markup_parse_tag(p, (int)(end - p), &tag);
+
+            if (n > 0 && tag.id != TAG_LBRACE) {
+                if (markup_is_inline_tag(tag.id)) {
+                    markup_apply(&st, &tag);
+                    font = font_for(ln->base, st.style);
+                    color = ink(&st, base_fg, back);
+                }
+                p += n;
+                continue;
+            }
+            cp = '{';                   /* "{{", or a brace that is just a brace */
+            p += n > 0 ? n : 1;
+        } else if (*p < 0x80) {
+            cp = *p++;
+        } else {
+            p += utf8_decode(p, end, &cp);
+        }
+
+        font_glyph(font, cp, &g);
+        if (st.style & ST_BG) gfx_fill_rect(c, x, sy, g.adv, ln->h, st.bg);
+        if (g.alpha)
+            gfx_blit_alpha(c, x + g.xoff, baseline - font_ascent(font) + g.yoff, g.alpha, g.w, g.h, color);
+        if (st.style & ST_UNDERLINE) gfx_fill_rect(c, x, baseline + 2, g.adv, 1, color);
+        if (st.style & ST_STRIKE)
+            gfx_fill_rect(c, x, baseline - font_size(font) * 3 / 10, g.adv, 1, color);
+        x += g.adv;
+    }
+}
+
+void reader_draw(Reader *r, Canvas *c)
+{
+    const Layout *l = &r->layout;
+    bool resting = r->scroll == r->target && !r->free_scroll;
+    int origin = TEXT_TOP - r->scroll;
+    int i;
+
+    if (!r->open || l->count == 0) return;
+    gfx_set_clip(c, 0, 0, SCREEN_W, VIEW_BOTTOM);
+    i = layout_line_at_y(l, (uint32_t)MAX(r->scroll, 0));
+    if (!resting && i > 0) i--;         /* its bottom padding may still be in view */
+
+    for (; i < l->count; i++) {
+        const Line *ln = &l->lines[i];
+        int sy = origin + (int)ln->y;
+        int pad = (ln->flags & LF_BOX_FIRST) ? r->cfg.box_pad_y : 0;
+
+        if (sy - ln->pre - pad >= VIEW_BOTTOM) break;
+        /* a page at rest ends with its last whole line, never half of one */
+        if (resting && origin + line_bottom(r, ln) > TEXT_TOP + TEXT_H) break;
+
+        draw_decor(r, c, ln, sy);
+        if (ln->kind == LINE_TEXT)
+            draw_text_line(r, c, ln, sy);
+        else if (ln->kind == LINE_RULE)
+            gfx_fill_rect(c, ln->x + ln->w / 6, sy + ln->h / 2, ln->w - ln->w / 3, 1, theme.faint);
+    }
+    gfx_reset_clip(c);
+}

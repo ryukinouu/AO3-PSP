@@ -1,0 +1,47 @@
+# AO3 Reader - PSP build (pspdev toolchain).
+#
+# From the repository root:
+#
+#   docker run --rm -v "$PWD":/src -w /src/psp_reader pspdev/pspdev make
+#
+# This produces EBOOT.PBP in this folder.  `make dist` also lays out the
+# folder to copy to the Memory Stick in ../dist/AO3Reader/.
+#
+# For a build that runs on your computer instead, see desktop.mk.
+
+TARGET = AO3Reader
+
+OBJS = src/main.o src/platform.o src/gfx.o src/fonts.o src/markup.o \
+       src/stream.o src/layout.o src/library.o src/save.o src/ui.o \
+       src/reader.o src/util.o src/assets.o
+
+# SDL_MAIN_HANDLED: we supply main() and the HOME-button callback ourselves,
+# so the reading position can be saved before the app exits (src/platform.c).
+CFLAGS = -O2 -G0 -std=gnu11 -Wall -Wextra -DSDL_MAIN_HANDLED \
+         $(shell psp-pkg-config --cflags SDL2_ttf sdl2)
+LIBS   = $(shell psp-pkg-config --static --libs SDL2_ttf sdl2) \
+         -lpsprtc -lpsppower -lpspctrl -lm
+
+BUILD_PRX       = 1
+# Do not ask for the extra memory of the PSP-2000 and later: the reader needs
+# a few megabytes, and this way it behaves the same on every model.
+PSP_LARGE_MEMORY = 0
+EXTRA_TARGETS   = EBOOT.PBP
+PSP_EBOOT_TITLE = AO3 Reader
+PSP_EBOOT_ICON  = assets/ICON0.PNG
+PSP_EBOOT_PIC1  = assets/PIC1.PNG
+
+PSPSDK = $(shell psp-config --pspsdk-path)
+include $(PSPSDK)/lib/build.mak
+
+# The fonts are embedded with .incbin: rebuild when they change.
+src/assets.o: src/assets.S $(wildcard assets/fonts/*.ttf)
+
+# Every source includes a few of the headers; rebuilding all of them when
+# one changes keeps this file simple and the build correct.
+$(filter-out src/assets.o,$(OBJS)): $(wildcard src/*.h)
+
+.PHONY: dist
+dist: EBOOT.PBP
+	mkdir -p ../dist/AO3Reader/books
+	cp EBOOT.PBP ../dist/AO3Reader/EBOOT.PBP

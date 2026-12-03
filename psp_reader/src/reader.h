@@ -1,0 +1,62 @@
+/*
+ * The reading view: one chapter, laid out and scrolled.
+ *
+ * Positions are kept in "document pixels" (0 = top of the chapter).  `target`
+ * is where the page should be and normally sits on the top of a line, so a
+ * page at rest shows whole lines only; `scroll` chases it over a few frames,
+ * which is what makes line and page turns glide instead of jump.
+ */
+#ifndef AO3_READER_H
+#define AO3_READER_H
+
+#include "common.h"
+#include "gfx.h"
+#include "layout.h"
+#include "stream.h"
+
+#define READER_FOOTER_H   16
+#define READER_TEXT_TOP   4     /* margin above the first line */
+#define READER_TEXT_SLACK 2     /* room under the last line for descenders */
+#define READER_TEXT_H     (SCREEN_H - READER_FOOTER_H - READER_TEXT_TOP - READER_TEXT_SLACK)
+
+typedef struct {
+    bool open;
+    char path[PATH_MAX_LEN];
+    LayoutConfig cfg;
+    Layout layout;
+    Window win;
+    int scroll;             /* what is on screen now */
+    int target;             /* what should be */
+    bool free_scroll;       /* the analog stick has moved the page off a line boundary */
+    int analog_frac;        /* sub-pixel remainder of analog scrolling, 1/256 px */
+    int analog_dir;         /* direction of the last analog movement */
+} Reader;
+
+/* Derive margins and line heights from the current reading fonts.  Call
+ * after fonts_set_reading(), before reader_open() or reader_relayout(). */
+void reader_configure(Reader *r);
+
+/* Open a chapter at the line containing byte `offset` (or on its last page). */
+bool reader_open(Reader *r, const char *path, uint32_t offset, bool at_end);
+void reader_close(Reader *r);
+/* Lay the chapter out again (text size or font changed), keeping the place. */
+bool reader_relayout(Reader *r);
+
+/* Each returns false if there is nowhere further to go in that direction. */
+bool reader_step(Reader *r, int dir);       /* one line */
+bool reader_page(Reader *r, int dir);       /* one screenful */
+/* Analog scrolling: `speed` is the stick deflection, 0 once it is released. */
+void reader_analog(Reader *r, int speed);
+
+/* Advance the scroll animation by one frame; true while it is moving. */
+bool reader_animate(Reader *r);
+void reader_draw(Reader *r, Canvas *c);
+
+bool reader_at_start(const Reader *r);
+bool reader_at_end(const Reader *r);
+/* Byte offset of the first line on the page: the reading position. */
+uint32_t reader_offset(const Reader *r);
+int reader_permille(const Reader *r);
+void reader_pages(const Reader *r, int *page, int *total);
+
+#endif
